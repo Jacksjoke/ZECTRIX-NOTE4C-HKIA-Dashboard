@@ -16,14 +16,22 @@ static bool clock_text(const char *s) {
         s[2] == ':' && isdigit((unsigned char)s[3]) && isdigit((unsigned char)s[4]) &&
         (s[0] < '2' || (s[0] == '2' && s[1] <= '3')) && s[3] <= '5';
 }
-static time_t hkt(const char *date, const char *clock) {
+static time_t day_start(const char *date) {
     int y, m, d;
-    if (strlen(date) != 10 || sscanf(date,"%4d-%2d-%2d",&y,&m,&d) != 3 ||
-        y < 2020 || y > 2099 || !clock_text(clock)) return 0;
-    struct tm t = {.tm_year=y-1900,.tm_mon=m-1,.tm_mday=d,
-                   .tm_hour=(clock[0]-'0')*10+clock[1]-'0',.tm_min=(clock[3]-'0')*10+clock[4]-'0'};
+    if (strlen(date) != 10 || strspn(date,"0123456789") != 4 || date[4] != '-' ||
+        strspn(date+5,"0123456789") != 2 || date[7] != '-' || strspn(date+8,"0123456789") != 2 ||
+        sscanf(date,"%4d-%2d-%2d",&y,&m,&d) != 3 ||
+        y < 2020 || y > 2099) return 0;
+    struct tm t = {.tm_year=y-1900,.tm_mon=m-1,.tm_mday=d};
     time_t result = mktime(&t);
     return t.tm_mday == d && t.tm_mon == m-1 ? result : 0;
+}
+
+static time_t at_time(time_t midnight,const char *clock) {
+    if (!midnight || !clock_text(clock)) return 0;
+    int hour=(clock[0]-'0')*10+clock[1]-'0';
+    int minute=(clock[3]-'0')*10+clock[4]-'0';
+    return midnight+3600*hour+60*minute;
 }
 
 static time_t published_time(const char *s) {
@@ -31,25 +39,47 @@ static time_t published_time(const char *s) {
     char date[11];
     memcpy(date,s,10);
     date[10] = 0;
-    return hkt(date, s+11); // The display shows minute precision.
+    return at_time(day_start(date),s+11); // The display shows minute precision.
 }
 
-static time_t event_time(const char *status, const char *date, time_t scheduled) {
-    // HKIA supplies explicit day/month/year in parentheses for cross-date events.
-    for (const char *s = status; *s; ++s) {
-        if (!isdigit((unsigned char)*s) || !clock_text(s)) continue;
-        int d, m, y;
-        char explicit_date[16];
-        const char *suffix = strchr(s+5,'(');
-        if (suffix && sscanf(suffix,"(%2d/%2d/%4d)",&d,&m,&y) == 3) {
-            snprintf(explicit_date,sizeof(explicit_date),"%04d-%02d-%02d",y,m,d);
-            date = explicit_date;
-        }
-        time_t t = hkt(date,s);
-        return t ? t : scheduled;
-    }
-    return scheduled;
+static bool status_is(const char *status, const char *label) {
+    size_t length = strlen(label);
+    return !strncasecmp(status,label,length) && (status[length] == '\0' || status[length] == ' ');
 }
+
+static bool completed(enum board b, const char *status) {
+    if (is_arrival(b)) return status_is(status,"Landed") || status_is(status,"At gate");
+    return status_is(status,"Dep") || status_is(status,"Departed");
+}
+
+static time_t estimated_time(time_t midnight, const char *status) {
+    const char *clock;
+    if (!strncasecmp(status,"Est at ",7)) clock = status+7;
+    else if (!strncasecmp(status,"Delayed to ",11)) clock = status+11;
+    else return 0;
+
+    if (strlen(clock) == 5) return at_time(midnight,clock);
+    // HKIA supplies an explicit date when the estimate falls on a different day.
+    if (strlen(clock) != 18 || clock[5] != ' ' || clock[6] != '(' || clock[9] != '/' ||
+        clock[12] != '/' || clock[17] != ')') return 0;
+    char iso_date[11];
+    snprintf(iso_date,sizeof(iso_date),"%.4s-%.2s-%.2s",clock+13,clock+10,clock+7);
+    return at_time(day_start(iso_date),clock);
+}
+
+bool flight_expire(struct schedule *s, time_t now) {
+    int past = 0;
+    while (past < s->count && flight_time(&s->rows[past])+60 <= now) ++past;
+    if (!past) return false;
+    s->count -= past;
+    memmove(s->rows,s->rows+past,s->count*sizeof(s->rows[0]));
+    return true;
+}
+
+time_t flight_next_expiry(const struct schedule *s) {
+    return s->count ? flight_time(&s->rows[0])+60 : 0;
+}
+
 bool flight_alert(const char *s) {
     return !strncasecmp(s,"cancel",6) || !strncasecmp(s,"delay",5) ||
         !strncasecmp(s,"divert",6) || !strncasecmp(s,"final call",10) ||
@@ -70,7 +100,7 @@ static void routes(char *dst, size_t size, const cJSON *list) {
 static void insert(struct schedule *s, const struct flight *f) {
     // Keep a bounded, stable list even if date buckets arrive out of order.
     int pos = 0;
-    while (pos < s->count && s->rows[pos].event <= f->event) ++pos;
+    while (pos < s->count && flight_time(&s->rows[pos]) <= flight_time(f)) ++pos;
     if (pos == FLIGHT_CAP) return;
     if (s->count < FLIGHT_CAP) ++s->count;
     memmove(s->rows+pos+1,s->rows+pos,(s->count-pos-1)*sizeof(*f));
@@ -81,6 +111,7 @@ bool flight_parse(const char *json, size_t length, enum board b, time_t now, str
     cJSON *root = cJSON_ParseWithLengthOpts(json,length+1,NULL,true);
     if (!cJSON_IsArray(root)) { cJSON_Delete(root); return false; }
     struct schedule candidate = {.fetched = now};
+    time_t minute = now - now % 60;
     struct tm local;
     localtime_r(&now,&local);
     char today[11];
@@ -93,7 +124,8 @@ bool flight_parse(const char *json, size_t length, enum board b, time_t now, str
             !!cJSON_IsTrue(arr) != is_arrival(b)) continue;
         const char *date = string(field(g,"date"));
         const cJSON *list = field(g,"list");
-        if (!cJSON_IsArray(list) || !hkt(date,"00:00")) { valid = false; break; }
+        time_t midnight=day_start(date);
+        if (!cJSON_IsArray(list) || !midnight) { valid = false; break; }
         if (!strcmp(today,date)) {
             found_today = true;
             candidate.published = published_time(string(field(g,"lastUpdatedTime")));
@@ -103,18 +135,18 @@ bool flight_parse(const char *json, size_t length, enum board b, time_t now, str
         cJSON_ArrayForEach(row,list) {
             const char *num = string(field(cJSON_GetArrayItem(field(row,"flight"),0),"no"));
             const char *clock = string(field(row,"time"));
-            struct flight f = {.scheduled = hkt(date,clock)};
+            struct flight f = {.scheduled = at_time(midnight,clock)};
             if (!*num || !f.scheduled || strlen(clock) != 5) continue;
             ++usable;
             const char *status = string(field(row,"status"));
-            f.event = event_time(status,date,f.scheduled);
-            time_t minute = now - now % 60;
-            bool active = !strncasecmp(status,"board",5) || !strcasecmp(status,"Final Call") ||
-                          !strncasecmp(status,"delay",5);
-            if (f.event < minute-15*60 && active && f.event >= minute-6*3600) f.event = minute;
-            if (f.event < minute-15*60 || f.event > minute+24*3600) continue;
-            snprintf(f.number,sizeof(f.number),"%s",num);
+            if (completed(b,status)) continue;
+            f.estimate = estimated_time(midnight,status);
+            if (!f.estimate && (status_is(status,"Delayed") || status_is(status,"Est at"))) continue;
+            time_t at = flight_time(&f);
+            if (at < minute || at > minute+24*3600) continue;
+            if (candidate.count==FLIGHT_CAP && at>=flight_time(&candidate.rows[FLIGHT_CAP-1])) continue;
             snprintf(f.status,sizeof(f.status),"%s",*status ? status : "Scheduled");
+            snprintf(f.number,sizeof(f.number),"%s",num);
             routes(f.route,sizeof(f.route),field(row,is_arrival(b) ? "origin" : "destination"));
             const char *facility = string(field(row,is_arrival(b) ? "baggage" : "gate"));
             snprintf(f.facility,sizeof(f.facility),"%s",*facility ? facility : "--");

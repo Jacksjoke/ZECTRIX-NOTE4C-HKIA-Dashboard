@@ -12,6 +12,7 @@
 #include "freertos/task.h"
 
 enum { POWER_HOLD=17, PANEL_POWER=6, BUSY=8, RESET=9, DC=10, CS=11, CLK=12, MOSI=13 };
+enum { FRAME_CHUNK = 10 * (SCREEN_W / 4) };
 static spi_device_handle_t spi;
 static adc_oneshot_unit_handle_t battery_adc;
 static adc_cali_handle_t battery_cal;
@@ -61,7 +62,7 @@ void note4c_init(void) {
     gpio_config_t busy = {.pin_bit_mask=1ULL<<BUSY,.mode=GPIO_MODE_INPUT,.pull_up_en=GPIO_PULLUP_ENABLE};
     ESP_ERROR_CHECK(gpio_config(&busy));
     spi_bus_config_t bus = {.mosi_io_num=MOSI,.miso_io_num=-1,.sclk_io_num=CLK,
-                            .quadwp_io_num=-1,.quadhd_io_num=-1,.max_transfer_sz=1024};
+                            .quadwp_io_num=-1,.quadhd_io_num=-1,.max_transfer_sz=FRAME_CHUNK};
     spi_device_interface_config_t dev = {.clock_speed_hz=8000000,.mode=0,.spics_io_num=CS,.queue_size=1};
     ESP_ERROR_CHECK(spi_bus_initialize(SPI3_HOST,&bus,SPI_DMA_CH_AUTO));
     ESP_ERROR_CHECK(spi_bus_add_device(SPI3_HOST,&dev,&spi));
@@ -91,8 +92,10 @@ bool note4c_show(const uint8_t *frame) {
     gpio_set_level(RESET,0); pause_ms(20);
     gpio_set_level(RESET,1); pause_ms(10);
     bool ok = ready() && command(0xE9) && argument(0x01) && command(0x10) && ready();
-    for (int y=0;ok && y<SCREEN_H;++y)
-        ok = send_bytes(true,frame+y*(SCREEN_W/4),SCREEN_W/4);
+    for (size_t offset=0;ok && offset<FRAME_BYTES;offset+=FRAME_CHUNK) {
+        size_t remaining=FRAME_BYTES-offset;
+        ok = send_bytes(true,frame+offset,remaining<FRAME_CHUNK ? remaining : FRAME_CHUNK);
+    }
     ok = ok && command(0x04) && ready() && command(0x12) && argument(0) && ready()
             && command(0x02) && argument(0) && ready();
     if (ok) {

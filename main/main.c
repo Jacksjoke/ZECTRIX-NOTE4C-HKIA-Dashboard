@@ -10,6 +10,7 @@
 #include "freertos/task.h"
 #include <stdlib.h>
 #include <string.h>
+#include <sys/time.h>
 
 enum action { PREVIOUS_PAGE, NEXT_PAGE, DETAILS, REFRESH };
 static QueueHandle_t keys;
@@ -18,25 +19,20 @@ static struct view {
     const char *error;
     int first;
     int64_t due;
-    unsigned quiet_polls;
     unsigned failures;
     bool manual_refresh;
 } views[BOARD_COUNT];
 
-enum { ACTIVE_SECONDS=60, QUIET_SECONDS=120, STAMP_SECONDS=300 };
+enum { FLIGHT_POLL_SECONDS=240, RETRY_SECONDS=120, RETRY_BACKOFF_SECONDS=300, STAMP_SECONDS=300 };
 static const int64_t SECOND_US=1000000;
 
-static int next_poll_seconds(struct view *v, bool changed) {
-    if (v->error) {
-        static const int retry_seconds[]={60,120,300};
-        v->quiet_polls=0;
-        if (v->failures<3) ++v->failures;
-        return retry_seconds[v->failures-1];
+static int next_poll_seconds(struct view *v) {
+    if (!v->error) {
+        v->failures=0;
+        return FLIGHT_POLL_SECONDS;
     }
-    if (changed || v->manual_refresh || v->failures) v->quiet_polls=0;
-    else if (v->quiet_polls<3) ++v->quiet_polls;
-    v->failures=0;
-    return v->quiet_polls==3 ? QUIET_SECONDS : ACTIVE_SECONDS;
+    if (v->failures<3) ++v->failures;
+    return v->failures<3 ? RETRY_SECONDS : RETRY_BACKOFF_SECONDS;
 }
 
 static int pressed_key(void) {
@@ -86,6 +82,7 @@ static enum board selected_flight_board(void) {
 static void apply(enum action a) {
     if (a==PREVIOUS_PAGE || a==NEXT_PAGE) {
         page=(page+(a==NEXT_PAGE ? 1 : PAGE_COUNT-1))%PAGE_COUNT;
+        if (page==PAGE_ARRIVALS || page==PAGE_DEPARTURES) views[selected_flight_board()].first=0;
         return;
     }
     if (page==PAGE_MAPS) {
@@ -131,28 +128,41 @@ static TickType_t wait_until(int64_t due,bool valid) {
 static TickType_t update_flights(struct panel *p) {
     enum board b=selected_flight_board();
     struct view *v=&views[b];
-    bool polled=esp_timer_get_time()>=v->due;
+    // If an expiry and a network check coincide, update the cached board first.
+    bool expired=flight_expire(&v->schedule,time(NULL));
+    bool polled=!expired && esp_timer_get_time()>=v->due;
     if (polled) {
         v->error=network_fetch(b,&v->schedule);
         if (v->error) ESP_LOGW("HKG","%s on board %d",v->error,b);
-        if (v->first>last_offset(v)) v->first=last_offset(v);
     }
-    time_t now=time(NULL);
+    // A request can span a minute boundary. Sample the clock again before drawing.
+    struct timeval wall;
+    gettimeofday(&wall,NULL);
+    int64_t sampled_at=esp_timer_get_time();
+    time_t now=wall.tv_sec;
+    flight_expire(&v->schedule,now);
+    if (v->first>last_offset(v)) v->first=last_offset(v);
     time_t latest=v->schedule.published ? v->schedule.published : v->schedule.fetched;
     time_t compare_stamp=p->valid && p->stamp ? p->stamp : latest;
     screen_board(p->frame,b,&v->schedule,v->first,v->error,now,compare_stamp);
     screen_battery(p->frame,p->battery);
     bool changed=!p->valid || memcmp(p->shown,p->frame,FRAME_BYTES)!=0;
     int64_t checked_at=esp_timer_get_time();
-    if (polled) v->due=checked_at+next_poll_seconds(v,changed)*SECOND_US;
+    if (polled) v->due=checked_at+next_poll_seconds(v)*SECOND_US;
     bool stamp_due=v->manual_refresh || checked_at-p->last_paint>=STAMP_SECONDS*SECOND_US;
     v->manual_refresh=false;
     if (changed || (stamp_due && compare_stamp!=latest)) {
         if (compare_stamp!=latest)
-            screen_board(p->frame,b,&v->schedule,v->first,v->error,now,latest);
+            screen_board_footer(p->frame,&v->schedule,v->first,v->error,now,latest);
         present(p,latest);
     }
-    return wait_until(v->due,p->valid);
+    int64_t wake_at=v->due;
+    time_t next_expiry=flight_next_expiry(&v->schedule);
+    if (next_expiry) {
+        int64_t expires_at=sampled_at+(next_expiry-now)*SECOND_US-wall.tv_usec;
+        if (expires_at<wake_at) wake_at=expires_at;
+    }
+    return wait_until(wake_at,p->valid);
 }
 static TickType_t update_page(struct panel *p) {
     if (page==PAGE_MAPS) {

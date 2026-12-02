@@ -15,6 +15,10 @@ static void pixel(uint8_t *fb, int x, int y, enum ink ink) {
     *v = (*v & ~(3u<<shift)) | (ink<<shift);
 }
 static void rect(uint8_t *fb,int x,int y,int w,int h,enum ink ink) {
+    if (x==0 && w==SCREEN_W && y>=0 && h>0 && y+h<=SCREEN_H) {
+        memset(fb+y*(SCREEN_W/4),ink*0x55,h*(SCREEN_W/4));
+        return;
+    }
     for (int j=y; j<y+h; ++j)
         for (int i=x; i<x+w; ++i) pixel(fb,i,j,ink);
 }
@@ -43,20 +47,21 @@ static int label(uint8_t *fb,int x,int y,int end,const struct font *f,enum ink i
 }
 static void masthead(uint8_t *fb) {
     memset(fb,0x55,FRAME_BYTES);
-    label(fb,10,22,322,&f18,BLACK,"Hong Kong International Airport Flight Info");
+    rect(fb,0,0,SCREEN_W,30,BLACK);
+    label(fb,8,21,322,&f18,WHITE,"Hong Kong International Airport Flight Info");
 }
 void screen_battery(uint8_t *fb,int percent) {
     char text[8]="--%";
-    rect(fb,325,0,75,30,WHITE);
-    rect(fb,329,10,22,12,BLACK);
-    rect(fb,351,13,3,6,BLACK);
-    rect(fb,331,12,18,8,WHITE);
+    rect(fb,325,0,75,30,BLACK);
+    rect(fb,329,10,22,12,WHITE);
+    rect(fb,351,13,3,6,WHITE);
+    rect(fb,331,12,18,8,BLACK);
     if (percent>=0 && percent<=100) {
         int fill=(percent*16+50)/100;
-        rect(fb,332,13,fill,6,percent<=15 ? RED : BLACK);
+        rect(fb,332,13,fill,6,percent<=15 ? RED : WHITE);
         snprintf(text,sizeof(text),"%d%%",percent);
     }
-    label(fb,391-width(&f16,text),22,393,&f16,BLACK,text);
+    label(fb,391-width(&f16,text),21,393,&f16,WHITE,text);
 }
 static void local_format(char *buf,size_t n,const char *fmt,time_t t) {
     struct tm local;
@@ -65,25 +70,31 @@ static void local_format(char *buf,size_t n,const char *fmt,time_t t) {
 }
 static void page_header(uint8_t *fb,enum page page) {
     masthead(fb);
-    rect(fb,0,32,SCREEN_W,28,BLACK);
     for (int i=0;i<PAGE_COUNT;++i) {
         int left=i*SCREEN_W/PAGE_COUNT, right=(i+1)*SCREEN_W/PAGE_COUNT;
-        bool active=(int)page==i;
-        if (active) rect(fb,left,32,right-left,27,YELLOW);
-        label(fb,(left+right-width(&f16,tabs[i]))/2,51,right,&f16,active ? BLACK : WHITE,tabs[i]);
+        if ((enum page)i==page) {
+            rect(fb,left,30,right-left,24,YELLOW);
+            rect(fb,left,51,right-left,3,BLACK);
+        }
+        label(fb,(left+right-width(&f16,tabs[i]))/2,47,right,&f16,BLACK,tabs[i]);
     }
+    rect(fb,0,54,SCREEN_W,1,BLACK);
 }
 static void setup_header(uint8_t *fb,const char *title) {
     masthead(fb);
-    rect(fb,0,32,SCREEN_W,28,BLACK);
-    label(fb,10,52,391,&f18,YELLOW,title);
+    rect(fb,0,30,SCREEN_W,25,YELLOW);
+    label(fb,8,48,391,&f18,BLACK,title);
+    rect(fb,0,54,SCREEN_W,1,BLACK);
 }
 static void footer(uint8_t *fb,const char *left,const char *right,bool warning) {
-    rect(fb,0,277,SCREEN_W,23,warning ? YELLOW : BLACK);
-    enum ink ink=warning ? BLACK : WHITE;
-    int right_x=390-width(&f14,right);
-    label(fb,10,293,right_x-8,&f14,ink,left);
-    label(fb,right_x,293,392,&f14,ink,right);
+    rect(fb,0,277,SCREEN_W,23,warning ? YELLOW : WHITE);
+    rect(fb,0,277,SCREEN_W,1,BLACK);
+    int right_x=392-width(&f14,right);
+    label(fb,8,293,right_x-8,&f14,BLACK,left);
+    if (*right) {
+        rect(fb,right_x-6,282,1,13,BLACK);
+        label(fb,right_x,293,394,&f14,BLACK,right);
+    }
 }
 // Switch to the compact font for long route lists, combined gates or belt identifiers.
 static void fit_label(uint8_t *fb,int x,int y,int end,const struct font *primary,
@@ -101,48 +112,77 @@ void screen_board(uint8_t *fb,enum board b,const struct schedule *s,int first,
                   const char *error,time_t now,time_t footer_stamp) {
     bool arrival=is_arrival(b);
     page_header(fb,arrival ? PAGE_ARRIVALS : PAGE_DEPARTURES);
-    char text[100],stamp[32],range[56]="";
+    char text[100];
     if (s->count) {
-        // Put a shared date above the time column; mixed-date groups keep a date on each row.
         int end=first+ROWS<s->count ? first+ROWS : s->count;
-        char day[16],row_day[16];
-        local_format(day,sizeof(day),"%d %b",s->rows[first].scheduled);
-        bool shared_day=true;
-        for (int k=first+1;k<end;++k) {
-            local_format(row_day,sizeof(row_day),"%d %b",s->rows[k].scheduled);
-            if (strcmp(day,row_day)) { shared_day=false; break; }
-        }
-        if (shared_day) snprintf(text,sizeof(text),"Sched  %s",day);
-        else snprintf(text,sizeof(text),"Scheduled");
-        label(fb,10,77,95,&f14,BLACK,text);
-        label(fb,98,77,214,&f14,BLACK,"Flight / Status");
-        label(fb,221,77,329,&f14,BLACK,arrival ? "Origin" : "Destination");
-        label(fb,342,77,393,&f14,BLACK,arrival ? "Belt" : "Gate");
-        rect(fb,9,82,382,2,BLACK);
+        char day[12],previous_day[12];
+        local_format(previous_day,sizeof(previous_day),"%d %b",flight_time(&s->rows[first]));
+        local_format(day,sizeof(day),"%d %b",flight_time(&s->rows[end-1]));
+        // The rows are sorted. Reserve the extra date column only on overnight pages.
+        bool overnight=strcmp(day,previous_day)!=0;
+        int flight_x=overnight ? 94 : 63;
+        int route_x=overnight ? 160 : 139;
+        bool has_terminal=false;
+        for (int i=first;i<end;++i)
+            if (s->rows[i].terminal[0]) { has_terminal=true; break; }
+        int facility_x=has_terminal ? 214 : 244;
+        label(fb,8,70,flight_x-3,&f14,BLACK,previous_day);
+        label(fb,flight_x,70,route_x-3,&f14,BLACK,"Flight");
+        label(fb,route_x,70,facility_x-3,&f14,BLACK,arrival ? "From" : "To");
+        label(fb,facility_x,70,facility_x+40,&f14,BLACK,arrival ? "Belt" : "Gate");
+        if (has_terminal) label(fb,256,70,288,&f14,BLACK,"Term");
+        label(fb,290,70,394,&f14,BLACK,arrival ? "ETA" : "Status");
+        rect(fb,8,74,384,2,BLACK);
         for (int i=first;i<end;++i) {
             const struct flight *r=&s->rows[i];
-            int top=85+(i-first)*38;
-            bool alert=flight_alert(r->status);
-            local_format(text,sizeof(text),"%H:%M",r->scheduled);
-            label(fb,10,top+(shared_day ? 26 : 19),96,&f22,BLACK,text);
-            if (!shared_day) {
-                local_format(text,sizeof(text),"%d %b",r->scheduled);
-                label(fb,11,top+33,96,&f14,BLACK,text);
+            int baseline=91+(i-first)*20;
+            time_t at=flight_time(r);
+            local_format(day,sizeof(day),"%d %b",at);
+            bool new_day=strcmp(day,previous_day)!=0;
+            if (new_day || i-first==5) rect(fb,8,baseline-16,384,1,BLACK);
+            local_format(text,sizeof(text),"%H:%M",at);
+            label(fb,8,baseline,52,&f18,BLACK,text);
+            if (new_day) {
+                label(fb,51,baseline,92,&f14,BLACK,day);
+                strcpy(previous_day,day);
             }
-            fit_label(fb,98,top+19,217,&f22,BLACK,r->number);
-            fit_label(fb,221,top+19,332,&f20,BLACK,r->route);
-            if (alert) rect(fb,98,top+24,3,10,RED);
-            fit_label(fb,alert ? 107 : 98,top+33,331,&f14,alert ? RED : BLACK,r->status);
-            fit_label(fb,342,top+19,393,&f22,BLACK,r->facility);
-            fit_label(fb,343,top+33,393,&f14,BLACK,r->terminal);
-            if (i+1<end) rect(fb,9,top+37,382,1,BLACK);
+            fit_label(fb,flight_x,baseline,route_x-3,&f18,BLACK,r->number);
+            fit_label(fb,route_x,baseline,facility_x-3,&f16,BLACK,r->route);
+            fit_label(fb,facility_x,baseline,facility_x+40,&f18,BLACK,r->facility);
+            if (has_terminal) fit_label(fb,256,baseline,287,&f14,BLACK,r->terminal);
+            const char *status=r->status;
+            bool alert=flight_alert(status) || r->estimate>r->scheduled;
+            if (arrival && r->estimate) {
+                local_format(text,sizeof(text),"%H:%M",r->estimate);
+                status=text;
+            } else if (r->estimate) {
+                char scheduled[24];
+                local_format(scheduled,sizeof(scheduled),"%d %b",r->scheduled);
+                bool same_day=strcmp(day,scheduled)==0;
+                local_format(scheduled,sizeof(scheduled),same_day ? "%H:%M" : "%d/%m %H:%M",r->scheduled);
+                snprintf(text,sizeof(text),"Was %s",scheduled);
+                status=text;
+            }
+            if (strcmp(status,"Scheduled")) {
+                if (alert) rect(fb,289,baseline-10,2,10,RED);
+                fit_label(fb,alert ? 294 : 289,baseline,394,&f16,alert ? RED : BLACK,status);
+            }
         }
-        const char *next=s->count>ROWS && !error ? "   |   Front for more" : "";
-        snprintf(range,sizeof(range),"%d-%d of %d%s",first+1,end,s->count,next);
     } else {
         bool waiting=!s->fetched;
-        label(fb,14,155,391,&f27,BLACK,waiting ? "Waiting for flight data" : "No flights in this window");
+        const char *empty=error ? "No upcoming flights in cache" : "No upcoming flights";
+        label(fb,14,155,391,&f27,BLACK,waiting ? "Waiting for flight data" : empty);
         label(fb,15,181,391,&f18,BLACK,"The board refreshes automatically.");
+    }
+    screen_board_footer(fb,s,first,error,now,footer_stamp);
+}
+void screen_board_footer(uint8_t *fb,const struct schedule *s,int first,const char *error,
+                         time_t now,time_t footer_stamp) {
+    char text[100],stamp[32],range[56]="";
+    if (s->count) {
+        int end=first+ROWS<s->count ? first+ROWS : s->count;
+        snprintf(range,sizeof(range),"%d-%d/%d%s",first+1,end,s->count,
+                 s->count>ROWS && !error ? "   Front >" : "");
     }
     bool aged=s->published && (now-s->published>15*60 || s->published>now+5*60);
     const char *state=error ? error : (aged ? "STALE FEED" : (s->published ? "HKIA" : "FETCHED"));
@@ -173,7 +213,7 @@ static void gate_map(uint8_t *fb) {
     const int stops[]={51,142,236,348};
     for (unsigned i=0;i<sizeof(stops)/sizeof(stops[0]);++i) map_stop(fb,stops[i],rail_y);
     // Departing passengers travel from T2 towards the T1 gates.
-    for (int i=0;i<7;++i) rect(fb,310+i,rail_y-i,1,2*i+1,RED);
+    for (int i=0;i<7;++i) rect(fb,298+i,rail_y-i,1,2*i+1,RED);
     map_center(fb,51,200,&f20,"Midfield");
     map_center(fb,51,218,&f14,"Gates 201-230");
     map_center(fb,142,200,&f20,"T1 West");
@@ -182,6 +222,7 @@ static void gate_map(uint8_t *fb) {
     map_center(fb,236,218,&f14,"Gates 1-12, 22-36");
     map_center(fb,348,200,&f20,"From T2");
     map_center(fb,348,218,&f14,"After security");
+    rect(fb,10,237,380,1,BLACK);
     rect(fb,12,252,24,4,RED);
     label(fb,44,259,243,&f16,BLACK,"Automated People Mover");
     for (int x=245;x<270;x+=8) rect(fb,x,253,5,3,BLACK);
@@ -219,10 +260,11 @@ void screen_map(uint8_t *fb,enum airport_map map) {
     bool gates=map==MAP_GATES;
     label(fb,10,89,286,&f27,BLACK,gates ? "Boarding gates" : "Ground transport");
     label(fb,390-width(&f16,"Schematic"),87,392,&f16,BLACK,"Schematic");
-    rect(fb,10,97,380,2,BLACK);
+    rect(fb,10,96,380,1,BLACK);
     if (gates) gate_map(fb);
     else transport_map(fb);
-    footer(fb,"Front button   Switch map",gates ? "Map 1 of 2" : "Map 2 of 2",false);
+    footer(fb,gates ? "Map 1 of 2" : "Map 2 of 2",
+           gates ? "Front   Ground transport >" : "Front   Boarding gates >",false);
 }
 static bool old_observation(time_t at,time_t now) {
     return now-at>25*60 || at>now+5*60;
@@ -258,8 +300,7 @@ void screen_weather(uint8_t *fb,const struct airport_weather *weather,const char
     const char *source="Hong Kong Observatory";
     label(fb,390-width(&f16,source),87,392,&f16,BLACK,source);
     rect(fb,10,97,380,2,BLACK);
-    rect(fb,199,105,1,163,BLACK);
-    rect(fb,10,182,380,1,BLACK);
+    rect(fb,199,105,1,68,BLACK);
     const struct observation *temp=&weather->readings[AIR_TEMPERATURE];
     const struct observation *humidity=&weather->readings[HUMIDITY];
     const struct observation *wind=&weather->readings[WIND];
@@ -271,11 +312,17 @@ void screen_weather(uint8_t *fb,const struct airport_weather *weather,const char
     label(fb,211,121,391,&f16,BLACK,"Relative humidity");
     weather_value(fb,12,shared ? 163 : 154,temp->at ? temp->value : "--","C",true);
     weather_value(fb,211,shared ? 163 : 154,humidity->at ? humidity->value : "--","%",false);
-    label(fb,12,203,191,&f16,BLACK,"Mean wind (10 min)");
-    label(fb,211,203,391,&f16,BLACK,"Peak gust (10 min)");
-    weather_value(fb,12,241,wind->at ? wind->value : "--","km/h",false);
-    weather_value(fb,211,241,wind->gust[0] ? wind->gust : "--","km/h",false);
-    if (wind->direction[0]) label(fb,12,shared ? 263 : 256,195,&f16,BLACK,wind->direction);
+    rect(fb,10,180,380,22,BLACK);
+    label(fb,16,196,180,&f16,WHITE,"10-minute wind");
+    if (wind->direction[0]) {
+        char direction[40];
+        snprintf(direction,sizeof(direction),"Direction  %s",wind->direction);
+        label(fb,383-width(&f16,direction),196,385,&f16,WHITE,direction);
+    }
+    label(fb,12,222,191,&f16,BLACK,"Mean speed");
+    label(fb,211,222,391,&f16,BLACK,"Peak gust");
+    weather_value(fb,12,shared ? 262 : 253,wind->at ? wind->value : "--","km/h",false);
+    weather_value(fb,211,shared ? 262 : 253,wind->gust[0] ? wind->gust : "--","km/h",false);
 
     char observed[48]="HKO station observations";
     if (shared) {
