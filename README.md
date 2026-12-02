@@ -1,13 +1,13 @@
 # Hong Kong International Airport Flight Info
 
-**Beta firmware for the ZECTRIX NOTE4C.** The ESP32-S3 build, dashboard layouts and simulated controls have passed software tests. Physical display, Wi-Fi onboarding and battery operation still need verification on the kit. Back up your current firmware before installing.
+**Stable release 1.0.0 for the ZECTRIX NOTE4C.** Follow upcoming passenger flights at Hong Kong International Airport, view offline terminal maps and check the weather at Chek Lap Kok. The firmware reads public HKIA and HKO feeds directly. No API key or account is needed.
 
-The ZECTRIX NOTE4C shows four pages on its 400 × 300 four-color display. After Wi-Fi setup, it starts on **Pax Dep**. Press **Down** for the next page or **Up** for the previous page. The sequence wraps in either direction. The yellow tab marks the current page. All observation and flight times use Hong Kong time (UTC+8).
+The ZECTRIX NOTE4C shows four pages on its 400 × 300 four-color display. After Wi-Fi setup, it starts on **Pax Dep**. Press **Down** for the next page or **Up** for the previous page. The sequence wraps in either direction. The active tab has a yellow background and a black underline. All observation and flight times use Hong Kong time (UTC+8).
 
 | Page | Information |
 | --- | --- |
 | 1 · Pax Dep | Passenger departures, destination airports, status, gate and terminal when supplied |
-| 2 · Pax Arr | Passenger arrivals, origin airports, status, baggage belt and terminal when supplied |
+| 2 · Pax Arr | Passenger arrivals, origin airports, ETA in 24-hour HKT, baggage belt and terminal when supplied |
 | 3 · Airport Maps | Two offline schematics for boarding gates and ground transport |
 | 4 · Airport Weather | HKO observations at Chek Lap Kok, including temperature, relative humidity, wind and gusts |
 
@@ -36,7 +36,7 @@ Use a **four-color NOTE4C Dev Kit, PCB v1.0**, with an ESP32-S3 N16R8 and SSD268
 
 If the port is missing, hold the round **front BOOT** button, tap the left **RESET** pinhole, release BOOT, then select the port again. A normal reset returns to the dashboard. To restore the original firmware and settings, write the verified full-device backup to `0x0` on the same kit. [Espressif flash commands](https://docs.espressif.com/projects/esptool/en/latest/esp32s3/esptool/basic-commands.html)
 
-The distributed merged image is 1,197,824 bytes. Its SHA-256 is `261232144bb8114d0ab35b485a281d0f2ae7aa4a48bec2c176a5d72a81381867`.
+The distributed merged image is 1,199,248 bytes. Its SHA-256 is `8d5dd0f8229b41c3b75eff38dbd4fdf2c5d8a817d73cb912c56efead2803093b`.
 
 ## Connect to Wi-Fi
 
@@ -52,23 +52,28 @@ To change Wi-Fi or correct a password, hold the **upper side button**, tap RESET
 | --- | --- |
 | Press and release the lower side button (Down) | Next page in the order Pax Dep → Pax Arr → Maps → Weather → Pax Dep |
 | Press and release the upper side button (Up) | Previous page, wrapping from Pax Dep to Weather |
-| Tap the front button on a flight page | Show the next five flights, wrapping back to the first group |
+| Tap the front button on a flight page | Show the next ten flights, wrapping back to the first group |
 | Tap the front button on Maps | Switch between boarding gates and ground transport |
 | Hold the front button for at least one second, then release on a flight or weather page | Fetch fresh information |
 
-Each flight screen shows the scheduled time and date, first listed flight number, airport codes and status. A slash separates stops on a multi-airport route. Codeshares occupy one row per movement. A missing gate or belt appears as `--`. Red highlights cancellations, delays, diversions, final calls and closed gates.
+Each flight screen shows the flight time and date in HKT, first listed flight number, airport codes and status. A slash separates stops on a multi-airport route. Codeshares occupy one row per movement. A missing gate or belt appears as `--`. Red highlights cancellations, delays, diversions, final calls and closed gates.
 
-The board keeps up to 30 flights per view. It orders them by the reported event time when available, including estimates and actual times, then by the feed’s order for ties. This lets a delayed flight stay visible when its scheduled time has passed. The window includes the last 15 minutes and the next 24 hours. Boarding, final-call and delayed flights without a recent event time remain eligible for up to six hours. When all five visible flights share a date, it appears above their times. A group spanning midnight shows the scheduled date under each time.
+Both passenger boards show up to 30 flights from the current Hong Kong minute through the next 24 hours. The large time is HKIA’s estimate when available, otherwise the scheduled time. Flights are sorted by that same time, with ties in feed order. Each screen holds ten flights. Gate or belt numbers and terminals have separate columns. When a group has no terminal information, the route column expands. The last column is labelled **ETA** on Pax Arr and **Status** on Pax Dep. For revised arrivals, ETA shows the airport estimate in 24-hour Hong Kong time (e.g. **21:16**). For revised departures, Status shows “Was” and the original scheduled time, including the original date when it differs. Routine scheduled flights leave this column blank.
 
-The NOTE4C checks the selected flight board every **60 seconds**. After three consecutive successful checks with the same visible flights and status, it checks every **120 seconds**. A visible change or a successful manual refresh restores the one-minute interval. The other passenger board uses its cached results until selected and due for a check. These are device polling intervals. In four live passenger-departure samples on 24 November 2026, the reported source timestamp advanced by 38, 54 and 27 seconds. Each response advertised a 30-second cache lifetime. [HKIA passenger departures](https://www.hongkongairport.com/en/flights/departures/passenger.page)
+- A flight marked **Delayed** without a valid new time is hidden, even before its scheduled departure or arrival. It can return when HKIA supplies an estimate in the display window.
+- At 20:00 HKT, a 19:50 departure revised to 20:25 appears under **20:25**. Its row expires at 20:26 unless HKIA revises it again. An earlier estimate also takes effect, including an estimate on a different calendar date.
+- **Boarding**, **Final Call** and **Gate Closed** expire with the scheduled minute unless HKIA supplies a revised time. A confirmed departure disappears on the next successful check. Pax Arr removes flights marked **Landed** or **At gate**.
+- Cached rows expire by the device’s synchronized Hong Kong clock, including between network checks, while offline and when returning to a flight page. Returning opens the earliest group. When the displayed times span midnight, a horizontal rule and date mark the first flight of the new day.
 
-A yellow footer flags a feed warning, and urgent flight statuses carry a red marker and status text. A changed flight, gate, belt, page or feed warning triggers a screen update as soon as the board detects it. If only the timestamp has advanced, the next poll at least five minutes after the last completed redraw updates the footer. A manual refresh can update it sooner. The footer uses the airport’s update time, or **FETCHED** and the retrieval time when the feed omits a timestamp. **STALE FEED** flags an airport timestamp over 15 minutes old or unexpectedly in the future. If a request fails, the board keeps the last successful rows in RAM. Repeated failures use retry intervals of one minute, two minutes, then five minutes. A successful recovery returns to one-minute checks.
+The NOTE4C polls the selected flight board **four minutes (240 seconds) after each successful check**. Hold the front button for one second and release to check immediately. New gate assignments, estimates and completion reports appear on the next successful check. The other passenger board uses its cached results until selected and due for a check. In five samples per feed on 26 November 2026, HKIA’s source timestamps advanced by 30 and 51 seconds for departures and by 32 and 51 seconds for arrivals. Both feeds advertised a 30-second cache lifetime. [HKIA passenger departures](https://www.hongkongairport.com/en/flights/departures/passenger.page)
+
+A yellow footer flags a feed warning, and urgent flight statuses carry a red marker and status text. A changed flight, gate, belt, page or feed warning triggers a screen update as soon as the board detects it. If only the timestamp has advanced, the next poll at least five minutes after the last completed redraw updates the footer. A manual refresh can update it sooner. The footer uses the airport’s update time, or **FETCHED** and the retrieval time when the feed omits a timestamp. **STALE FEED** flags an airport timestamp over 15 minutes old or unexpectedly in the future. Between network checks, the device uses its clock to remove elapsed rows from the cache and update the screen at the next expiry. This also works while offline. A panel update already in progress or a network request crossing the boundary can delay what is visible until the next screen refresh. If a request fails, remaining eligible rows stay available in RAM. The first two consecutive failures each schedule a retry in two minutes. From the third failure onward, the board retries every five minutes. A successful check restores the four-minute interval.
 
 ## Airport Maps
 
 The boarding-gate schematic shows the Automated People Mover connections between T2, the T1 halls and the Midfield Concourse, plus the Sky Bridge walking connection to the Satellite Concourse. The ground-transport schematic shows terminal access from the Airport Express departures platform and the bus and taxi connections from T1 arrivals. Both maps show connections at schematic scale. Follow airport signs for individual gates, lifts and walking paths. [HKIA official map](https://www.hongkongairport.com/en/map/) · [HKIA passenger access guide](https://www.hongkongairport.com/en/passenger-guide/airport-facilities-services/special-needs-access) · [HKIA Terminal 2 access](https://www.hongkongairport.com/en/media-centre/news-stories-updates/HKIA_T2_Departure)
 
-Both maps are built into the firmware. After Wi-Fi setup, the Maps page works even when the internet connection is down. Once the selected map is drawn, the dashboard waits for a button press. It pauses both flight and weather polling on this page. Tap the front button to switch maps. Down opens Weather and Up opens Pax Arr.
+Both maps are built into the firmware. After Wi-Fi setup, the Maps page works even when the internet connection is down. Once the selected map is drawn, the dashboard waits for a button press. It pauses both flight and weather polling on this page. The footer names the map that the front button opens. Tap the front button to switch maps. Down opens Weather and Up opens Pax Arr.
 
 ## Airport Weather
 
@@ -89,7 +94,7 @@ For development on a kit already using this project’s partition layout, `idf.p
 
 ## Hardware and data sources
 
-The SSD2683 driver uses SPI3 in mode 0, the reference OTP initialization and a 30,000-byte framebuffer. Black, white, yellow and red use packed pixel values 0, 1, 2 and 3. It waits for active-low BUSY, puts the panel to sleep after a full refresh, and switches off its power rail. GPIO17 holds battery power on. [Pinned NOTE4C board source](https://github.com/LazyYoun/youn-ink-fourcolor-firmware/tree/8907e59300fde3b77a385dba9f3070b0de17b4c8/firmware/main/boards/zectrix-s3-epaper-4.2)
+The SSD2683 driver uses SPI3 in mode 0, the reference OTP initialization and a 30,000-byte framebuffer. Black, white, yellow and red use packed pixel values 0, 1, 2 and 3. Each full image uses 30 SPI data transfers of 1,000 bytes. It waits for active-low BUSY, puts the panel to sleep after a full refresh, and switches off its power rail. GPIO17 holds battery power on. [Pinned NOTE4C board source](https://github.com/LazyYoun/youn-ink-fourcolor-firmware/tree/8907e59300fde3b77a385dba9f3070b0de17b4c8/firmware/main/boards/zectrix-s3-epaper-4.2)
 
 The battery icon and percentage sit at the upper right on all dashboard and device setup screens. The firmware averages ten calibrated readings from GPIO4 (ADC1 channel 3), accounts for the 2:1 divider and applies the NOTE4C reference voltage-to-percentage curve. Load and charging can affect this estimate. An unavailable reading displays `--%`. The icon updates when the screen would already redraw. Maps keeps its last reading while idle. [NOTE4C pin map](https://wiki.zectrix.com/en/hardware/note4c/quick-start) · [Reference battery calculation](https://github.com/LazyYoun/youn-ink-fourcolor-firmware/blob/8907e59300fde3b77a385dba9f3070b0de17b4c8/firmware/main/boards/zectrix-s3-epaper-4.2/zectrix-s3-epaper-4.2.cc#L491-L550)
 
@@ -97,9 +102,29 @@ While connected to a router, the Wi-Fi radio uses modem sleep between beacon che
 
 The firmware requests the same public HTTPS service used by HKIA’s flight pages, with the Hong Kong date, English language, a two-day span, passenger flights only and the selected direction. It synchronizes time over NTP and validates the airport certificate using Espressif’s CA bundle. Live updates require internet access to NTP and the selected source, HKIA or HKO. The website feed can change independently of the firmware. [Passenger arrivals](https://www.hongkongairport.com/en/flights/arrivals/passenger.page) · [Passenger departures](https://www.hongkongairport.com/en/flights/departures/passenger.page)
 
+## Battery testing
+
+A 24-hour host simulation ran the two-minute and four-minute builds separately on Pax Dep and Pax Arr. Each run used the flight-page loop with one visible flight, no button presses, instantaneous successful network requests and a 12-second panel refresh. The busy feed changed the visible gate or belt every minute. The quiet feed changed only its timestamp. Both pages gave the same counts.
+
+| Simulated workload per day | Two-minute checks | Four-minute checks | Two-minute redraws | Four-minute redraws |
+| --- | ---: | ---: | ---: | ---: |
+| Busy | 720 | 360 | 720 | 360 |
+| Quiet | 720 | 360 | 240 | 180 |
+
+Four-minute polling reduced automatic network checks by 50%. It reduced full e-paper redraws by 50% on the busy feed and 25% on the quiet feed. Real traffic, manual refreshes and local flight expirations can change the counts.
+
+Battery runtime on a physical kit is still unmeasured. For a discharge test, start with a fully charged NOTE4C on Pax Dep, record when USB power is disconnected and leave it on the same Wi-Fi network. A battery-side power logger can record the time of shutdown without powering the board over USB. E-paper retains its last image after shutdown. For a comparison between builds, repeat with the same cell, page, Wi-Fi conditions and comparable flight activity.
+
 ## Verification
 
-The firmware compiled and linked for ESP32-S3. A host test exercised the production parser and renderer with both HKIA passenger feeds captured on 24 November 2026. It also checked rejection of cargo and wrong-direction records, codeshares, missing fields, cross-midnight estimates, malformed responses, and preservation of a previous schedule after failure. A simulated clock and a 12-second panel refresh exercised the firmware’s main loop, including active and quiet polling, immediate gate and error redraws, delayed timestamp redraws, retry backoff, manual refresh and the four-page cycle. It held Maps idle for over 15 simulated minutes with zero network fetches or redraws, switched schematics, then exercised ten-minute weather polling, partial failure and recovery. Live HKO samples were checked for station selection, units, timestamps and handling of missing or regressing readings. The screen preview came from the same packed pixel buffers sent to the panel. An independent ZXing decoder recovered the matching network name and password from the 400 × 300 Wi-Fi setup framebuffer. A mobile-sized browser test exercised open and secured networks, non-ASCII names, unsupported entries, rescanning, manual entry and the save request. Host tests exercised bidirectional side-button navigation, the departure-first startup order, QR and network-list paging, scan deduplication and calibrated voltage conversion with simulated inputs. Layout checks covered a group spanning midnight, long routes, mixed weather timestamps, partial feed failures, a three-digit battery percentage, and low and unavailable battery readings. An independent QR decoder also checked the redesigned setup screen. The preview uses an illustrative 72% charge. Radio reception, physical buttons, battery accuracy and runtime still require testing with a connected NOTE4C.
+The firmware builds with ESP-IDF 5.5.3 for ESP32-S3. Host tests covered the following behavior.
+
+- Flight selection and sorting against captured HKIA departures and arrivals, including 482 board/time comparisons across midnight, revised estimates, completed flights, untimed delays and offline expiry.
+- Four-minute flight polling, retry backoff, manual refresh, ten-flight pagination, side-button navigation, idle maps and ten-minute weather polling with partial failure and recovery.
+- Rendering from the same pixel buffers sent to the panel, including revised arrival times, overnight flights, weather timestamps and battery readings. The setup QR code was decoded independently. The preview shows an illustrative 72% battery charge.
+- Wi-Fi network selection, including hidden, open and secured networks, simulated button presses and voltage-to-percentage conversion.
+
+Physical display operation, radio reception, onboarding, button behavior and battery accuracy still need verification on the kit. The simulation counts requests and screen redraws. Physical battery runtime is unmeasured.
 
 The panel sequence derives from the MIT-licensed NOTE4C reference project. Barlow Semi Condensed is provided as monochrome glyphs under the SIL Open Font License. The corresponding notices are in `licenses/`.
 
