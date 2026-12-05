@@ -1,0 +1,28 @@
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+    authors:
+      - dependabot
+  categories:
+    - title: "New Features & UI"
+      labels:
+        - enhancement
+        - feature
+        - ui
+    - title: "Power, Network & Performance"
+      labels:
+        - optimization
+        - performance
+        - power
+    - title: "Bug Fixes"
+      labels:
+        - bug
+        - fix
+    - title: "Documentation & Maintenance"
+      labels:
+        - documentation
+        - chore
+    - title: "Other Changes"
+      labels:
+        - "*"
