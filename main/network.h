@@ -7,8 +7,10 @@
 void network_init(void);
 bool network_load(wifi_config_t *cfg);
 void network_station(const wifi_config_t *cfg);
-// Starts a temporary WPA2 setup network, and returns its on-screen credentials.
-void network_setup(char ssid[33], char password[17]);
+void network_wifi_suspend(void);
+// Starts a temporary WPA2 setup network, captive portal DNS, and setup server.
+// Calls on_restart() after saving credentials so the caller can restart safely.
+void network_setup(char ssid[33], char password[17], void (*on_restart)(void));
 bool network_scan(struct nearby *out);
 // NULL means success. On failure the previous schedule is retained.
 const char *network_fetch(enum board b, struct schedule *out);
