@@ -2,6 +2,32 @@
 
 All notable changes to **HKIA Flight Info** (`ZECTRIX-NOTE4C-HKIA-Dashboard`) are documented in this file.
 
+## [3.0.0] - 2026-12-17
+
+### Added
+- **First-Time Install Welcome Index Poster (`screen_welcome`):** Minimalist double-framed poster displayed once on fresh installation before Wi-Fi is configured, featuring the `[HKG]` aviation wings crest, custom Chek Lap Kok / Lantau skyline silhouette (climbing jet, Sky Bridge, Terminal 1 vaulted concourse, ATC Tower, Terminal 2), `Press any button to start setup` CTA pill, and `V3.0.0` tag. Waits in Wi-Fi-OFF light sleep without overlaying the dashboard battery widget.
+- **Automatic Live Page Cycling (`AUTO`):** Rotates `PAX DEP → PAX ARR → AIRLINES → WEATHER → PAX DEP` automatically every `5 min` by default (configurable `3 / 5 / 10 / 15 min`), auto-pauses on manual button activity for `10 min` (configurable `5 / 10 / 15 min`), displays live masthead state badges (solid yellow `AUTO` = active, hollow yellow-bordered `AUTO` = paused), and applies a 90 s anti-double-refresh coalescing guard before upcoming switches.
+- **On-Device Interactive Settings Menu (`screen_settings`):** Opened from any page via **Hold `OK` ≥ 10 s** (triggers live at 10 s while held, with release disarmed). Provides card-based vector-icon controls for:
+  - `Auto-Switch Live Pages` (ON/OFF rounded toggle switch)
+  - `Auto-Switch Interval` (`3 / 5 / 10 / 15 min`)
+  - `Manual Pause Auto-Resume` (`5 / 10 / 15 min`)
+  - `Sync HKIA & HKO Data Now` (`Run Now`)
+  - `Launch Wi-Fi QR Setup AP` (`QR AP`, via safe one-shot NVS `setup_once` boot flag — no RESET pinhole required; cancellable back via `Hold OK 1–5 s` when saved Wi-Fi exists)
+  - Live `Connected: <SSID> (<IP>)` / Standby network status banner, `[UP/DN] Move [OK] Select [Hold OK] Back` keycap footer, and 3-minute auto-exit timeout. Preferences persist in NVS.
+- **Three-Runway System (3RS), T2 Concourse & L4 Bus Gates on Map 1:** Upgraded the offline Airfield Boarding Gates map with HKIA's **Third / North Runway (`07L/25R`)**, **T2 Concourse** (`Upcoming` red badge + red dashed underground APM tunnel), and Terminal 1 East Hall **Level 4 Remote Bus Gates (`511–515` & `520–524`)**.
+- **Bidirectional Subpage Navigation:** Added **Hold `UP` `1–5 s`** (previous 9 rows, wrapping to last subpage) and **Hold `DOWN` `1–5 s`** (next 9 rows, wrapping to 1–9) on `PAX DEP`, `PAX ARR`, and `AIRLINES`.
+
+### Changed & Optimized
+- **Unified `OK` button naming & ergonomic hold windows:**
+  - Renamed all on-screen `Front` / `FRONT` prompts to **`OK`** (`[OK] Select`, `[Hold OK] Back`, `OK Transport >`, `OK Gates >`, `Hold OK Refresh`, `OK Scan`).
+  - Scoped `Hold OK 1–5 s` on the dashboard to **HKO Weather live refresh** (and Save & Back in Settings / Cancel in Wi-Fi QR setup), with safe dead zones (`5–10 s` on `OK`, `> 5 s` on `UP`/`DOWN`) to prevent accidental refreshes or page flips on cancelled holds.
+  - Moved Auto-Switch ON/OFF exclusively into the Settings menu; updated HTTP `User-Agent` to `NOTE4C-HKG/3.0` and `PROJECT_VER` to `3.0.0`.
+- **Battery impact verified via 24-hour discrete-event simulation:** Confirmed `V3.0.0` default 5-minute Auto-Switch draws nearly identical daily energy (`+0.4% to +2.8%`, `~9.1–15.3 days` estimated on NOTE4C's `2,000 mAh` cell) compared with manual `PAX DEP`, as 42% fewer HTTPS polls offset extra e-paper refreshes.
+
+### Fixed
+- Guarded `present_frame()` with `show_battery` so the Welcome poster retains ADC low-battery cutoff protection without drawing a black battery overlay across the poster border.
+- Prevented unintended Wi-Fi rescans in `run_setup()` on non-`DETAILS` actions.
+
 ## [2.0.0] - 2026-12-05
 
 ### Added
