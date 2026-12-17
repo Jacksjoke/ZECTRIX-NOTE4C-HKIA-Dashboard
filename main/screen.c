@@ -197,19 +197,40 @@ static void local_format(char *buf, size_t n, const char *fmt, time_t t) {
     strftime(buf, n, fmt, &local);
 }
 
-/* --- Unified v2.0.0 Aviation Chrome --- */
+/* --- Unified Aviation Chrome --- */
 
-static void masthead(uint8_t *fb, const char *badge) {
+static enum auto_mode current_auto_mode = AUTO_OFF;
+
+void screen_auto_mode(enum auto_mode mode) {
+    current_auto_mode = mode;
+}
+
+static void masthead(uint8_t *fb, const char *badge, bool show_auto) {
     memset(fb, 0x55, FRAME_BYTES);
     rect(fb, 0, 0, SCREEN_W, 25, BLACK);
     pill(fb, 6, 4, 36, 17, YELLOW, false, YELLOW);
     center_label(fb, 24, 17, &f14, BLACK, "HKG");
-    label(fb, 48, 18, 260, &f18, WHITE, "HKIA Flight Info");
+    label(fb, 48, 18, 220, &f18, WHITE, "HKIA Flight Info");
+    int right_edge = 318;
     if (badge && *badge) {
         int bw = width(&f14, badge) + 10;
-        int bx = 318 - bw;
+        int bx = right_edge - bw;
         pill(fb, bx, 5, bw, 15, YELLOW, false, YELLOW);
-        center_label(fb, bx + bw / 2, 16, &f14, BLACK, badge);
+        center_label(fb, bx + bw / 2, 17, &f14, BLACK, badge);
+        right_edge = bx - 5;
+    }
+    if (show_auto && current_auto_mode != AUTO_OFF) {
+        const char *tag = "AUTO";
+        int aw = width(&f14, tag) + 10;
+        int ax = right_edge - aw;
+        if (current_auto_mode == AUTO_ACTIVE) {
+            pill(fb, ax, 5, aw, 15, YELLOW, false, YELLOW);
+            center_label(fb, ax + aw / 2, 17, &f14, BLACK, tag);
+        } else {
+            // AUTO_PAUSED: hollow yellow-bordered badge while 10-min manual hold counts down
+            pill(fb, ax, 5, aw, 15, BLACK, true, YELLOW);
+            center_label(fb, ax + aw / 2, 17, &f14, YELLOW, tag);
+        }
     }
 }
 
@@ -228,7 +249,7 @@ void screen_battery(uint8_t *fb, int percent) {
 }
 
 static void page_header_badge(uint8_t *fb, enum page page, const char *badge) {
-    masthead(fb, badge);
+    masthead(fb, badge, true);
     for (int i = 0; i < PAGE_COUNT; ++i) {
         int left = i * SCREEN_W / PAGE_COUNT, right = (i + 1) * SCREEN_W / PAGE_COUNT;
         if ((enum page)i == page) {
@@ -247,7 +268,7 @@ static void page_header(uint8_t *fb, enum page page) {
 }
 
 static void setup_header(uint8_t *fb, const char *title) {
-    masthead(fb, "PORTAL");
+    masthead(fb, "PORTAL", false);
     rect(fb, 0, 25, SCREEN_W, 20, YELLOW);
     label(fb, 8, 40, 392, &f16, BLACK, title);
     rect(fb, 0, 44, SCREEN_W, 1, BLACK);
@@ -615,7 +636,7 @@ void screen_airlines(uint8_t *fb, const struct schedule *dep, int first,
         local_format(stamp, sizeof(stamp), "%d %b %H:%M HKT", ts);
         snprintf(left, sizeof(left), "%s  |  %s", error ? error : (aged ? "STALE" : "HKIA Check-in"), stamp);
     } else {
-        snprintf(left, sizeof(left), "HKIA Check-in Guide  |  Hold Refresh");
+        snprintf(left, sizeof(left), "HKIA Check-in Guide  |  Hold UP/DN Page");
     }
     footer(fb, left, range, page_idx, page_total, live && (error || aged));
 }
@@ -629,15 +650,15 @@ static void draw_station_node(uint8_t *fb, int cx, int cy, enum ink ring, enum i
 }
 
 static void draw_runway(uint8_t *fb, int x, int y, int w) {
-    // Solid black tarmac strip (8px tall) with white piano-key thresholds & dashed centerline
-    rect(fb, x, y, w, 8, BLACK);
+    // Solid black tarmac strip (7px tall) with white piano-key thresholds & dashed centerline
+    rect(fb, x, y, w, 7, BLACK);
     for (int k = 0; k < 3; ++k) {
         rect(fb, x + 3, y + 1 + k * 2, 6, 1, WHITE);
         rect(fb, x + w - 9, y + 1 + k * 2, 6, 1, WHITE);
     }
-    for (int cx = x + 16; cx < x + w - 18; cx += 14) {
-        int len = cx + 8 < x + w - 14 ? 8 : (x + w - 14 - cx);
-        if (len > 0) rect(fb, cx, y + 3, len, 2, WHITE);
+    for (int cx = x + 15; cx < x + w - 17; cx += 14) {
+        int len = cx + 8 < x + w - 13 ? 8 : (x + w - 13 - cx);
+        if (len > 0) rect(fb, cx, y + 3, len, 1, WHITE);
     }
 }
 
@@ -734,56 +755,76 @@ static void draw_icon_taxi(uint8_t *fb, int x, int y) {
 }
 
 static void gate_map(uint8_t *fb) {
-    // Centre Runway (immediately north of Satellite / Midfield / T1)
-    draw_runway(fb, 10, 49, 338);
-    label(fb, 10, 70, 50, &f14, BLACK, "07C");
-    label(fb, 348 - width(&f14, "25C"), 70, 352, &f14, BLACK, "25C");
+    // 1. North Runway / Third Runway (07L / 25R) — HKIA Three-Runway System (3RS)
+    draw_runway(fb, 10, 47, 344);
+    label(fb, 10, 66, 48, &f14, BLACK, "07L");
+    label(fb, 354 - width(&f14, "25R"), 66, 358, &f14, BLACK, "25R");
 
     // Aviation North compass rose (top-right)
-    center_label(fb, 374, 58, &f14, RED, "N");
-    fill_triangle(fb, 374, 60, 369, 69, 379, 69, RED);
-    draw_line(fb, 369, 69, 374, 78, 1, BLACK);
-    draw_line(fb, 379, 69, 374, 78, 1, BLACK);
-    rect(fb, 364, 69, 4, 1, BLACK);
-    rect(fb, 380, 69, 4, 1, BLACK);
+    center_label(fb, 378, 56, &f14, RED, "N");
+    fill_triangle(fb, 378, 58, 373, 66, 383, 66, RED);
+    draw_line(fb, 373, 66, 378, 74, 1, BLACK);
+    draw_line(fb, 383, 66, 378, 74, 1, BLACK);
+    rect(fb, 368, 66, 4, 1, BLACK);
+    rect(fb, 384, 66, 4, 1, BLACK);
+
+    // 2. T2 Concourse (T2C — Boarding Gates opening in 2027, between 07L/25R & 07C/25C)
+    draw_chamfer_building(fb, 94, 57, 206, 25, 4);
+    const int t2c_stubs[] = {112, 136, 160, 184, 208, 232, 256, 280};
+    for (unsigned i = 0; i < sizeof(t2c_stubs) / sizeof(t2c_stubs[0]); ++i)
+        rect(fb, t2c_stubs[i], 55, 2, 2, BLACK);
+    label(fb, 104, 75, 218, &f16, BLACK, "T2 Concourse");
+    pill(fb, 218, 62, 72, 15, RED, false, RED);
+    center_label(fb, 254, 75, &f14, WHITE, "Upcoming");
+
+    // Planned 2027 underground APM tunnel (T2 <-> under Centre Runway <-> T2 Concourse)
+    for (int xx = 303; xx < 362; xx += 6) rect(fb, xx, 70, 4, 3, RED);
+    for (int yy = 70; yy < 150; yy += 6) rect(fb, 360, yy, 3, 4, RED);
+    fill_triangle(fb, 361, 117, 356, 124, 366, 124, RED);
+    draw_station_node(fb, 300, 71, BLACK, RED);
+
+    // 3. Centre Runway (07C / 25C)
+    draw_runway(fb, 10, 88, 336);
+    label(fb, 10, 107, 48, &f14, BLACK, "07C");
+    label(fb, 346 - width(&f14, "25C"), 107, 350, &f14, BLACK, "25C");
 
     // Subtle taxiway centerline entering under Sky Bridge + taxiing jet silhouette
-    for (int tx = 162; tx < 232; tx += 5) rect(fb, tx, 118, 2, 1, BLACK);
-    draw_aircraft_mini(fb, 202, 118, BLACK);
+    for (int tx = 140; tx < 172; tx += 5) rect(fb, tx, 141, 2, 1, BLACK);
+    draw_aircraft_mini(fb, 156, 141, BLACK);
 
-    // North Satellite Concourse + Jetbridge stubs
-    draw_chamfer_building(fb, 192, 62, 96, 37, 4);
-    const int sat_gates[] = {206, 224, 256, 274};
+    // North Satellite Concourse (13-21) + Jetbridge stubs
+    draw_chamfer_building(fb, 138, 97, 86, 31, 4);
+    const int sat_gates[] = {150, 168, 194, 212};
     for (unsigned i = 0; i < sizeof(sat_gates) / sizeof(sat_gates[0]); ++i)
-        rect(fb, sat_gates[i], 59, 2, 3, BLACK);
-    center_label(fb, 240, 76, &f14, BLACK, "Satellite");
-    pill(fb, 212, 80, 56, 15, YELLOW, true, BLACK);
-    center_label(fb, 240, 93, &f14, BLACK, "13-21");
+        rect(fb, sat_gates[i], 95, 2, 2, BLACK);
+    center_label(fb, 181, 109, &f14, BLACK, "Satellite");
+    pill(fb, 155, 112, 52, 14, YELLOW, true, BLACK);
+    center_label(fb, 181, 124, &f14, BLACK, "13-21");
 
     // Elevated Yellow Sky Bridge spanning over the taxiway
-    rect(fb, 235, 99, 14, 40, BLACK);
-    rect(fb, 233, 99, 14, 39, YELLOW);
-    box_outline(fb, 233, 99, 14, 39, 1, BLACK);
-    for (int yy = 104; yy < 135; yy += 6) rect(fb, 236, yy, 8, 1, BLACK);
-    label(fb, 253, 113, 344, &f14, BLACK, "Sky Bridge");
-    label(fb, 253, 128, 344, &f14, RED, "~5m walk");
+    rect(fb, 176, 128, 14, 29, BLACK);
+    rect(fb, 174, 128, 14, 28, YELLOW);
+    box_outline(fb, 174, 128, 14, 28, 1, BLACK);
+    for (int yy = 133; yy < 153; yy += 5) rect(fb, 177, yy, 8, 1, BLACK);
+    label(fb, 194, 142, 258, &f14, BLACK, "Sky Bridge");
+    label(fb, 194, 153, 258, &f14, RED, "~5m walk");
 
     // Midfield Concourse (West) + Jetbridge stubs
-    draw_chamfer_building(fb, 10, 132, 68, 72, 6);
+    draw_chamfer_building(fb, 10, 150, 68, 60, 5);
     const int mf_gates[] = {24, 44, 64};
     for (unsigned i = 0; i < sizeof(mf_gates) / sizeof(mf_gates[0]); ++i) {
-        rect(fb, mf_gates[i], 129, 2, 3, BLACK);
-        rect(fb, mf_gates[i], 206, 2, 3, BLACK);
+        rect(fb, mf_gates[i], 147, 2, 3, BLACK);
+        rect(fb, mf_gates[i], 212, 2, 3, BLACK);
     }
-    center_label(fb, 44, 154, &f16, BLACK, "Midfield");
-    pill(fb, 16, 180, 56, 15, YELLOW, true, BLACK);
-    center_label(fb, 44, 193, &f14, BLACK, "201-230");
+    center_label(fb, 44, 167, &f16, BLACK, "Midfield");
+    pill(fb, 16, 188, 56, 15, YELLOW, true, BLACK);
+    center_label(fb, 44, 201, &f14, BLACK, "201-230");
 
     // Iconic HKIA Terminal 1 Y-Shaped Concourse with East Main Hall + architectural shadow
     static const struct pt t1_poly[14] = {
-        { 96, 105}, {124, 105}, {168, 137}, {270, 137}, {270, 131}, {306, 131},
-        {306, 205}, {270, 205}, {270, 199}, {168, 199}, {124, 231}, { 96, 231},
-        {130, 184}, {130, 152},
+        { 96, 128}, {118, 128}, {160, 156}, {268, 156}, {268, 150}, {310, 150},
+        {310, 210}, {268, 210}, {268, 206}, {160, 206}, {118, 232}, { 96, 232},
+        {130, 192}, {130, 166},
     };
     struct pt t1_shadow[14];
     for (int i = 0; i < 14; ++i) { t1_shadow[i].x = t1_poly[i].x + 2; t1_shadow[i].y = t1_poly[i].y + 2; }
@@ -794,62 +835,74 @@ static void gate_map(uint8_t *fb) {
         draw_line(fb, t1_poly[i].x, t1_poly[i].y, t1_poly[j].x, t1_poly[j].y, 2, BLACK);
     }
     // Miniature jetbridge gate stubs along T1 Central & Y-piers
-    const int t1_stubs[] = {184, 204, 224, 256};
+    const int t1_stubs[] = {200, 220, 240, 258};
     for (unsigned i = 0; i < sizeof(t1_stubs) / sizeof(t1_stubs[0]); ++i) {
-        rect(fb, t1_stubs[i], 134, 2, 3, BLACK);
-        rect(fb, t1_stubs[i], 201, 2, 3, BLACK);
+        rect(fb, t1_stubs[i], 153, 2, 3, BLACK);
+        rect(fb, t1_stubs[i], 208, 2, 3, BLACK);
     }
     // NW & SW wing jetbridge ticks
-    draw_line(fb, 105, 118, 101, 121, 2, BLACK);
-    draw_line(fb, 116, 132, 112, 135, 2, BLACK);
-    draw_line(fb, 105, 218, 101, 215, 2, BLACK);
-    draw_line(fb, 116, 204, 112, 201, 2, BLACK);
+    draw_line(fb, 105, 139, 101, 142, 2, BLACK);
+    draw_line(fb, 116, 152, 112, 155, 2, BLACK);
+    draw_line(fb, 105, 221, 101, 218, 2, BLACK);
+    draw_line(fb, 116, 208, 112, 205, 2, BLACK);
 
-    // Terminal 1 internal zone labels & gate pills (cleanly seated inside walls)
-    center_label(fb, 157, 154, &f16, BLACK, "T1 West");
-    pill(fb, 133, 180, 48, 15, YELLOW, true, BLACK);
-    center_label(fb, 157, 193, &f14, BLACK, "40-80");
+    // Terminal 1 East Hall Level 4 Remote Bus Gates: 511-515 (North) & 520-524 (South)
+    center_label(fb, 290, 118, &f14, BLACK, "L4 Bus");
+    pill(fb, 262, 122, 56, 15, BLACK, false, BLACK);
+    center_label(fb, 290, 135, &f14, YELLOW, "511-515");
+    for (int yy = 138; yy < 150; yy += 3) rect(fb, 289, yy, 2, 2, BLACK);
 
-    center_label(fb, 246, 154, &f16, BLACK, "T1 East");
-    pill(fb, 198, 180, 96, 15, YELLOW, true, BLACK);
-    center_label(fb, 246, 193, &f14, BLACK, "1-12 / 22-36");
+    for (int yy = 212; yy < 220; yy += 3) rect(fb, 289, yy, 2, 2, BLACK);
+    pill(fb, 262, 220, 56, 15, BLACK, false, BLACK);
+    center_label(fb, 290, 233, &f14, YELLOW, "520-524");
+    label(fb, 257 - width(&f14, "L4 Bus"), 233, 259, &f14, BLACK, "L4 Bus");
 
-    // Terminal 2 (East)
-    draw_chamfer_building(fb, 324, 132, 64, 72, 6);
-    center_label(fb, 356, 155, &f20, BLACK, "T2");
-    center_label(fb, 356, 192, &f14, BLACK, "Security");
+    // Terminal 1 internal zone labels & gate pills
+    center_label(fb, 157, 170, &f16, BLACK, "T1 West");
+    pill(fb, 133, 188, 48, 15, YELLOW, true, BLACK);
+    center_label(fb, 157, 201, &f14, BLACK, "40-80");
+
+    center_label(fb, 248, 170, &f16, BLACK, "T1 East");
+    pill(fb, 200, 188, 96, 15, YELLOW, true, BLACK);
+    center_label(fb, 248, 201, &f14, BLACK, "1-12 / 22-36");
+
+    // Terminal 2 Main Building (East — Check-in & Security)
+    draw_chamfer_building(fb, 328, 150, 60, 60, 5);
+    center_label(fb, 358, 168, &f18, BLACK, "T2");
+    center_label(fb, 358, 202, &f14, BLACK, "Security");
 
     // Bold Red APM underground rail (T2 -> T1 East -> T1 West -> Midfield)
-    const int rail_y = 168;
-    rect(fb, 44, rail_y - 2, 312, 5, RED);
-    const int arrows[] = {312, 196, 98};
+    const int rail_y = 179;
+    rect(fb, 44, rail_y - 2, 314, 5, RED);
+    const int arrows[] = {316, 196, 98};
     for (unsigned i = 0; i < sizeof(arrows) / sizeof(arrows[0]); ++i) {
         int ax = arrows[i];
         fill_triangle(fb, ax, rail_y, ax + 7, rail_y - 5, ax + 7, rail_y + 5, RED);
     }
-    const int stops[] = {44, 157, 240, 356};
+    const int stops[] = {44, 157, 244, 358};
     for (unsigned i = 0; i < sizeof(stops) / sizeof(stops[0]); ++i)
         draw_station_node(fb, stops[i], rail_y, BLACK, RED);
 
-    // South Runway (07R / 25L)
-    label(fb, 10, 234, 50, &f14, BLACK, "07R");
-    label(fb, 390 - width(&f14, "25L"), 234, 392, &f14, BLACK, "25L");
-    draw_runway(fb, 10, 238, 380);
+    // 4. South Runway (07R / 25L)
+    label(fb, 10, 239, 48, &f14, BLACK, "07R");
+    label(fb, 390 - width(&f14, "25L"), 239, 392, &f14, BLACK, "25L");
+    draw_runway(fb, 10, 242, 380);
 
-    // Crisp 3-item map legend bar
-    rect(fb, 10, 260, 24, 5, RED);
-    fill_circle(fb, 22, 262, 4, BLACK);
-    fill_circle(fb, 22, 262, 2, WHITE);
-    label(fb, 40, 267, 146, &f14, BLACK, "APM (2-4m)");
+    // Crisp 4-item map legend bar
+    rect(fb, 10, 261, 20, 5, RED);
+    fill_circle(fb, 20, 263, 4, BLACK);
+    fill_circle(fb, 20, 263, 2, WHITE);
+    label(fb, 35, 268, 106, &f14, BLACK, "APM (2-4m)");
 
-    pill(fb, 148, 257, 16, 11, YELLOW, true, BLACK);
-    label(fb, 170, 267, 262, &f14, BLACK, "Gate zone");
+    pill(fb, 114, 258, 15, 11, YELLOW, true, BLACK);
+    label(fb, 134, 268, 198, &f14, BLACK, "L6 Gates");
 
-    rect(fb, 266, 257, 10, 11, YELLOW);
-    box_outline(fb, 266, 257, 10, 11, 1, BLACK);
-    rect(fb, 268, 260, 6, 1, BLACK);
-    rect(fb, 268, 264, 6, 1, BLACK);
-    label(fb, 282, 267, 392, &f14, BLACK, "Walk / Bridge");
+    pill(fb, 206, 258, 15, 11, BLACK, false, BLACK);
+    rect(fb, 209, 262, 9, 3, YELLOW);
+    label(fb, 226, 268, 282, &f14, BLACK, "L4 Bus");
+
+    pill(fb, 288, 258, 15, 11, RED, false, RED);
+    label(fb, 308, 268, 392, &f14, BLACK, "T2 Upcoming");
 }
 
 static void transport_map(uint8_t *fb) {
@@ -973,7 +1026,7 @@ void screen_map(uint8_t *fb, enum airport_map map) {
     if (gates) gate_map(fb);
     else transport_map(fb);
     footer(fb, gates ? "Map 1 of 2  |  Boarding gates" : "Map 2 of 2  |  Public transport",
-           gates ? "Front  Transport >" : "Front  Gates >", -1, 0, false);
+           gates ? "OK  Transport >" : "OK  Gates >", -1, 0, false);
 }
 
 /* --- Page 4: Chek Lap Kok (VHHH) Aviation Weather Instrument --- */
@@ -1182,7 +1235,127 @@ void screen_weather(uint8_t *fb, const struct airport_weather *weather, const ch
 
     char observed[56] = "HKO station observations";
     if (shared) local_format(observed, sizeof(observed), "Observed  %d %b %H:%M HKT", temp->at);
-    footer(fb, error ? error : observed, shared ? "Hold  Refresh" : "Hong Kong time", -1, 0, error != NULL);
+    footer(fb, error ? error : observed, shared ? "Hold OK  Refresh" : "Hong Kong time", -1, 0, error != NULL);
+}
+
+/* --- First-Time Install Index / Welcome Poster --- */
+
+void screen_welcome(uint8_t *fb) {
+    memset(fb, 0x55, FRAME_BYTES);
+
+    // Minimalist double-line gallery poster frame
+    box_outline(fb, 7, 7, 386, 286, 1, BLACK);
+    box_outline(fb, 10, 10, 380, 280, 1, BLACK);
+
+    // Top aviation wings crest + [HKG] badge
+    pill(fb, 178, 22, 44, 19, YELLOW, true, BLACK);
+    center_label(fb, 200, 36, &f16, BLACK, "HKG");
+    // Stepped symmetric wings left & right of [HKG]
+    rect(fb, 144, 26, 29, 2, BLACK);
+    rect(fb, 151, 31, 22, 2, BLACK);
+    rect(fb, 159, 36, 14, 2, BLACK);
+    rect(fb, 227, 26, 29, 2, BLACK);
+    rect(fb, 227, 31, 22, 2, BLACK);
+    rect(fb, 227, 36, 14, 2, BLACK);
+
+    // Hero title & concise product subtitle
+    center_label(fb, 200, 71, &f27, BLACK, "HKIA Flight Info");
+    center_label(fb, 200, 91, &f14, BLACK, "ZECTRIX NOTE4C  |  Live Flights, Maps & Weather");
+
+    // Chek Lap Kok / Lantau Island architectural silhouette (x=30..370, horizon y=210)
+    const int base_y = 210;
+
+    // 1. Lantau mountain ridgeline in the background
+    draw_line(fb, 32, 205, 86, 154, 1, BLACK);
+    draw_line(fb, 86, 154, 150, 140, 1, BLACK);
+    draw_line(fb, 150, 140, 208, 153, 1, BLACK);
+    draw_line(fb, 208, 153, 282, 134, 1, BLACK);
+    draw_line(fb, 282, 134, 334, 158, 1, BLACK);
+    draw_line(fb, 334, 158, 368, 205, 1, BLACK);
+
+    // 2. Commercial jet climbing off Runway 07/25 with dotted ascent path
+    for (int i = 0; i < 6; ++i)
+        rect(fb, 54 + i * 7, 144 - i * 3, 3, 1, BLACK);
+    // Climbing jet silhouette (nose up-right at ~22 deg)
+    draw_line(fb, 94, 126, 120, 114, 3, BLACK);          // fuselage
+    draw_line(fb, 107, 120, 98, 108, 2, BLACK);          // upper swept wing
+    draw_line(fb, 110, 120, 113, 133, 2, BLACK);         // lower swept wing
+    fill_triangle(fb, 95, 124, 91, 116, 100, 122, RED);  // red tailfin accent
+
+    // 3. Left — HKIA Sky Bridge span over apron
+    rect(fb, 56, 184, 7, 26, BLACK);
+    rect(fb, 102, 184, 7, 26, BLACK);
+    rect(fb, 48, 176, 68, 10, BLACK);
+    rect(fb, 52, 179, 60, 4, YELLOW);
+    for (int x = 60; x < 110; x += 8) rect(fb, x, 179, 1, 4, BLACK);
+
+    // 4. Center — Iconic HKIA Terminal 1 vaulted wave-roof concourse
+    rect(fb, 126, 178, 116, 32, BLACK);
+    // 3 sweeping roof arches along top of Terminal 1
+    for (int a = 0; a < 3; ++a) {
+        int ax = 126 + a * 39;
+        static const int arch_h[19] = {0,2,4,5,7,8,9,10,10,11,10,10,9,8,7,5,4,2,0};
+        for (int dx = 0; dx < 38; ++dx) {
+            int idx = dx / 2;
+            int h = arch_h[idx < 19 ? idx : 18];
+            if (h > 0) rect(fb, ax + dx, 178 - h, 1, h, BLACK);
+        }
+    }
+    // Illuminated yellow concourse glass facade with evenly spaced mullions
+    rect(fb, 134, 187, 98, 11, YELLOW);
+    for (int x = 142; x < 232; x += 10) rect(fb, x, 187, 2, 11, BLACK);
+    rect(fb, 134, 192, 98, 1, BLACK);
+    // Subtle white vertical lobby columns below facade
+    for (int x = 138; x < 232; x += 13) rect(fb, x, 202, 2, 6, WHITE);
+
+    // 5. Right-Center — Iconic HKIA Air Traffic Control (ATC) Tower
+    // Tall tapered black shaft with subtle vertical beacon-slit windows
+    static const struct pt shaft[4] = {
+        {266, 146}, {282, 146}, {285, 210}, {263, 210},
+    };
+    fill_poly(fb, shaft, 4, BLACK);
+    for (int y = 152; y < 204; y += 5) {
+        rect(fb, 271, y, 2, 2, WHITE);
+        rect(fb, 276, y, 2, 2, WHITE);
+    }
+    // Flared panoramic ATC control cab
+    static const struct pt cab[4] = {
+        {254, 126}, {294, 126}, {286, 146}, {262, 146},
+    };
+    fill_poly(fb, cab, 4, BLACK);
+    // Yellow backlit control-room windows + dark mullions
+    static const struct pt glass[4] = {
+        {258, 130}, {290, 130}, {286, 139}, {262, 139},
+    };
+    fill_poly(fb, glass, 4, YELLOW);
+    for (int x = 266; x <= 282; x += 8) rect(fb, x, 130, 2, 9, BLACK);
+    // Roof equipment deck, radar dome & red obstruction beacon
+    rect(fb, 261, 122, 26, 4, BLACK);
+    fill_circle(fb, 274, 121, 5, BLACK);
+    rect(fb, 274, 110, 1, 10, BLACK);
+    rect(fb, 266, 115, 1, 8, BLACK);
+    fill_circle(fb, 274, 108, 2, RED);
+
+    // 6. Right — Terminal 2 Concourse Pavilion
+    rect(fb, 306, 186, 46, 24, BLACK);
+    static const struct pt t2_roof[4] = {
+        {302, 186}, {329, 176}, {356, 186}, {302, 186},
+    };
+    fill_poly(fb, t2_roof, 3, BLACK);
+    rect(fb, 312, 192, 34, 6, YELLOW);
+    for (int x = 319; x < 342; x += 9) rect(fb, x, 192, 2, 6, BLACK);
+
+    // 7. Horizon shoreline & dashed Chek Lap Kok water ripples
+    rect(fb, 30, base_y, 340, 1, BLACK);
+    for (int x = 36; x < 362; x += 14) rect(fb, x, base_y + 4, 7, 1, BLACK);
+    for (int x = 50; x < 350; x += 18) rect(fb, x, base_y + 8, 9, 1, BLACK);
+
+    // Centered bold dark CTA pill (matching poster layout)
+    pill(fb, 66, 230, 268, 24, BLACK, false, BLACK);
+    center_label(fb, 200, 247, &f16, YELLOW, "Press any button to start setup");
+
+    // Clean uppercase aviation footer
+    center_label(fb, 200, 274, &f14, BLACK, "HONG KONG INTERNATIONAL AIRPORT  |  V3.0.0");
 }
 
 /* --- Wi-Fi Setup Screens --- */
@@ -1243,12 +1416,12 @@ void screen_networks(uint8_t *fb, const struct nearby *list, int first, bool fai
     char text[72];
     if (failed) {
         snprintf(text, sizeof(text), "%s",
-                 list->count ? "Scan failed. Showing previous results." : "Scan failed. Press Front to retry.");
+                 list->count ? "Scan failed. Showing previous results." : "Scan failed. Press OK to retry.");
     } else if (list->count) {
         snprintf(text, sizeof(text), "Choose on phone  |  %d-%d of %d strongest first", first + 1,
                  first + NETWORK_ROWS < list->count ? first + NETWORK_ROWS : list->count, list->count);
     } else {
-        snprintf(text, sizeof(text), "No networks found. Press Front to retry.");
+        snprintf(text, sizeof(text), "No networks found. Press OK to retry.");
     }
     label(fb, 10, 64, 394, &f14, failed ? RED : BLACK, text);
     rect(fb, 10, 69, 380, 2, BLACK);
@@ -1294,5 +1467,188 @@ void screen_networks(uint8_t *fb, const struct nearby *list, int first, bool fai
 
         fit_label(fb, 10, y + 25, sec_x - 8, &f20, BLACK, n ? name : "?");
     }
-    footer(fb, "Up / Down  Browse or return to QR", "Front  Scan", -1, 0, false);
+    footer(fb, "Up / Down  Browse or return to QR", "OK  Scan", -1, 0, false);
+}
+
+/* --- On-Device Interactive Settings Menu (Hold OK >= 10 s from any page) --- */
+
+static void draw_icon_wifi_arcs(uint8_t *fb, int cx, int by, enum ink ink) {
+    // 3 concentric Wi-Fi wave arcs centered at (cx, by), ~15x11 px
+    fill_circle(fb, cx, by, 1, ink);
+    for (int dx = -3; dx <= 3; ++dx)
+        pixel(fb, cx + dx, by - 4 + (dx * dx) / 6, ink);
+    for (int dx = -5; dx <= 5; ++dx)
+        pixel(fb, cx + dx, by - 7 + (dx * dx) / 10, ink);
+    for (int dx = -7; dx <= 7; ++dx)
+        pixel(fb, cx + dx, by - 10 + (dx * dx) / 14, ink);
+}
+
+static void draw_icon_cycle(uint8_t *fb, int cx, int cy, enum ink ink) {
+    // Circular auto-cycle arrows (14x14)
+    draw_circle(fb, cx, cy, 6, ink);
+    rect(fb, cx - 7, cy - 1, 3, 2, ink == BLACK ? WHITE : BLACK);
+    rect(fb, cx + 5, cy, 3, 2, ink == BLACK ? WHITE : BLACK);
+    // Top-right arrowhead
+    fill_triangle(fb, cx + 6, cy - 1, cx + 2, cy - 4, cx + 6, cy - 5, ink);
+    // Bottom-left arrowhead
+    fill_triangle(fb, cx - 6, cy + 1, cx - 2, cy + 4, cx - 6, cy + 5, ink);
+}
+
+static void draw_icon_clock(uint8_t *fb, int cx, int cy, enum ink ink) {
+    draw_circle(fb, cx, cy, 6, ink);
+    rect(fb, cx, cy - 4, 1, 5, ink);
+    rect(fb, cx, cy, 4, 1, ink);
+}
+
+static void draw_icon_pause(uint8_t *fb, int cx, int cy, enum ink ink) {
+    draw_circle(fb, cx, cy, 6, ink);
+    rect(fb, cx - 3, cy - 3, 2, 7, ink);
+    rect(fb, cx + 1, cy - 3, 2, 7, ink);
+}
+
+static void draw_icon_sync(uint8_t *fb, int cx, int cy, enum ink ink) {
+    // Cloud silhouette with downward sync arrow
+    draw_circle(fb, cx - 3, cy - 1, 3, ink);
+    draw_circle(fb, cx + 2, cy - 2, 4, ink);
+    rect(fb, cx - 5, cy + 2, 11, 1, ink);
+    rect(fb, cx - 4, cy - 1, 9, 3, ink == BLACK ? WHITE : BLACK);
+    rect(fb, cx, cy - 1, 1, 6, ink);
+    draw_line(fb, cx - 2, cy + 3, cx, cy + 5, 1, ink);
+    draw_line(fb, cx + 2, cy + 3, cx, cy + 5, 1, ink);
+}
+
+static void draw_icon_qr(uint8_t *fb, int cx, int cy, enum ink ink) {
+    // 3 miniature QR finder squares + data dots (13x13)
+    int x = cx - 6, y = cy - 6;
+    box_outline(fb, x, y, 5, 5, 1, ink);       pixel(fb, x + 2, y + 2, ink);
+    box_outline(fb, x + 8, y, 5, 5, 1, ink);   pixel(fb, x + 10, y + 2, ink);
+    box_outline(fb, x, y + 8, 5, 5, 1, ink);   pixel(fb, x + 2, y + 10, ink);
+    rect(fb, x + 7, y + 7, 2, 2, ink);
+    rect(fb, x + 11, y + 7, 2, 2, ink);
+    rect(fb, x + 9, y + 9, 2, 2, ink);
+    rect(fb, x + 7, y + 11, 2, 2, ink);
+    rect(fb, x + 11, y + 11, 2, 2, ink);
+}
+
+static void draw_toggle_switch(uint8_t *fb, int x, int y, bool on, bool selected) {
+    // Rounded pill toggle switch (36 x 18 px) + ON/OFF text left of switch
+    const char *st = on ? "ON" : "OFF";
+    enum ink lbl_ink = selected ? (on ? YELLOW : WHITE) : BLACK;
+    label(fb, x - 6 - width(&f14, st), y + 14, x - 4, &f14, lbl_ink, st);
+
+    int w = 36, h = 18;
+    if (on) {
+        enum ink track = selected ? YELLOW : BLACK;
+        enum ink knob = selected ? BLACK : WHITE;
+        pill(fb, x, y, w, h, track, false, track);
+        fill_circle(fb, x + w - 9, y + h / 2, 6, knob);
+    } else {
+        enum ink track = selected ? BLACK : WHITE;
+        enum ink border = selected ? YELLOW : BLACK;
+        pill(fb, x, y, w, h, track, true, border);
+        fill_circle(fb, x + 9, y + h / 2, 5, border);
+    }
+}
+
+static int draw_keycap(uint8_t *fb, int x, int y, const char *key, const char *desc, bool dark) {
+    int kw = width(&f14, key) + 10;
+    pill(fb, x, y, kw, 17, dark ? BLACK : YELLOW, !dark, BLACK);
+    center_label(fb, x + kw / 2, y + 13, &f14, dark ? YELLOW : BLACK, key);
+    int pen = label(fb, x + kw + 5, y + 13, SCREEN_W - 8, &f14, BLACK, desc);
+    return pen;
+}
+
+void screen_settings(uint8_t *fb, const struct app_settings *cfg, int selected,
+                     const char *ssid, const char *ip, bool wifi_connected, time_t now) {
+    memset(fb, 0x55, FRAME_BYTES);
+
+    // Unified dark masthead: [HKG] Settings - HKIA Flight Info  [WiFi] HH:MM [Batt]
+    rect(fb, 0, 0, SCREEN_W, 25, BLACK);
+    pill(fb, 6, 4, 36, 17, YELLOW, false, YELLOW);
+    center_label(fb, 24, 17, &f14, BLACK, "HKG");
+    label(fb, 48, 18, 250, &f16, WHITE, "Settings - HKIA Flight Info");
+
+    draw_icon_wifi_arcs(fb, 260, 17, wifi_connected ? YELLOW : WHITE);
+    if (!wifi_connected) draw_line(fb, 255, 7, 265, 17, 1, RED);
+    if (now > 1700000000) {
+        char hhmm[8];
+        local_format(hhmm, sizeof(hhmm), "%H:%M", now);
+        label(fb, 275, 18, 318, &f16, WHITE, hhmm);
+    }
+
+    // 5 interactive settings rows + 1 bottom Wi-Fi status info banner
+    char val_interval[12], val_resume[12];
+    snprintf(val_interval, sizeof(val_interval), "%d min", cfg->auto_interval_min);
+    snprintf(val_resume, sizeof(val_resume), "%d min", cfg->auto_resume_min);
+
+    const char *labels[SET_ROW_COUNT] = {
+        [SET_AUTO_ENABLED]  = "Auto-Switch Live Pages",
+        [SET_AUTO_INTERVAL] = "Auto-Switch Interval",
+        [SET_AUTO_RESUME]   = "Manual Pause Auto-Resume",
+        [SET_SYNC_NOW]      = "Sync HKIA & HKO Data Now",
+        [SET_WIFI_SETUP]    = "Launch Wi-Fi QR Setup AP",
+    };
+    const char *values[SET_ROW_COUNT] = {
+        [SET_AUTO_ENABLED]  = NULL,
+        [SET_AUTO_INTERVAL] = val_interval,
+        [SET_AUTO_RESUME]   = val_resume,
+        [SET_SYNC_NOW]      = "Run Now",
+        [SET_WIFI_SETUP]    = "QR AP",
+    };
+
+    for (int i = 0; i < SET_ROW_COUNT; ++i) {
+        int ry = 32 + i * 39;
+        bool sel = (i == selected);
+        pill(fb, 10, ry, 380, 34, sel ? BLACK : WHITE, !sel, BLACK);
+
+        enum ink ic = sel ? YELLOW : BLACK;
+        int icx = 28, icy = ry + 17;
+        if (i == SET_AUTO_ENABLED)       draw_icon_cycle(fb, icx, icy, ic);
+        else if (i == SET_AUTO_INTERVAL) draw_icon_clock(fb, icx, icy, ic);
+        else if (i == SET_AUTO_RESUME)   draw_icon_pause(fb, icx, icy, ic);
+        else if (i == SET_SYNC_NOW)      draw_icon_sync(fb, icx, icy, ic);
+        else                             draw_icon_qr(fb, icx, icy, ic);
+
+        label(fb, 46, ry + 23, 294, &f16, sel ? WHITE : BLACK, labels[i]);
+
+        if (i == SET_AUTO_ENABLED) {
+            draw_toggle_switch(fb, 344, ry + 8, cfg->auto_enabled, sel);
+        } else {
+            const char *v = values[i];
+            int pw = width(&f14, v) + 18;
+            if (pw < 62) pw = 62;
+            int px = 381 - pw;
+            bool active_opt = (i == SET_AUTO_INTERVAL || i == SET_AUTO_RESUME) && cfg->auto_enabled;
+            enum ink bg = sel ? YELLOW : (active_opt ? YELLOW : WHITE);
+            pill(fb, px, ry + 7, pw, 20, bg, !sel, BLACK);
+            center_label(fb, px + pw / 2, ry + 22, &f14, BLACK, v);
+        }
+    }
+
+    // Bottom info banner (non-selectable): current Wi-Fi SSID & IP address
+    int iy = 32 + SET_ROW_COUNT * 39;
+    pill(fb, 10, iy, 380, 34, WHITE, true, BLACK);
+    draw_icon_wifi_arcs(fb, 28, iy + 22, BLACK);
+    if (!wifi_connected) draw_line(fb, 22, iy + 12, 34, iy + 23, 2, RED);
+
+    char info[96];
+    if (wifi_connected && ssid && *ssid && ip && *ip) {
+        snprintf(info, sizeof(info), "Connected: %s (%s)", ssid, ip);
+    } else if (wifi_connected && ssid && *ssid) {
+        snprintf(info, sizeof(info), "Connected: %s", ssid);
+    } else if (ssid && *ssid) {
+        snprintf(info, sizeof(info), "Saved Wi-Fi: %s (Standby)", ssid);
+    } else {
+        snprintf(info, sizeof(info), "Wi-Fi: Not configured");
+    }
+    fit_label(fb, 46, iy + 23, 380, &f16, BLACK, info);
+
+    // Keycap action hint footer + firmware version tag
+    rect(fb, 0, 272, SCREEN_W, 28, WHITE);
+    rect(fb, 0, 272, SCREEN_W, 1, BLACK);
+    int x = 10;
+    x = draw_keycap(fb, x, 278, "UP/DN", "Move", false) + 12;
+    x = draw_keycap(fb, x, 278, "OK", "Select", false) + 12;
+    draw_keycap(fb, x, 278, "Hold OK", "Back", true);
+    label(fb, 390 - width(&f14, "V3.0.0"), 291, 392, &f14, BLACK, "V3.0.0");
 }

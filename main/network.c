@@ -28,6 +28,7 @@
 
 static EventGroupHandle_t net_events;
 static SemaphoreHandle_t scan_lock;
+static esp_netif_t *sta_netif;
 static wifi_config_t saved_station;
 static bool wifi_running;
 static bool clock_synced;
@@ -94,8 +95,74 @@ bool network_load(wifi_config_t *cfg) {
     return err == ESP_OK && len == sizeof(cfg->sta) && cfg->sta.ssid[0];
 }
 
+static bool valid_auto_interval(int m) {
+    return m == 3 || m == 5 || m == 10 || m == 15;
+}
+
+static bool valid_auto_resume(int m) {
+    return m == 5 || m == 10 || m == 15;
+}
+
+void network_load_settings(struct app_settings *out) {
+    out->auto_enabled = true;
+    out->auto_interval_min = 5;
+    out->auto_resume_min = 10;
+    nvs_handle_t nvs;
+    if (nvs_open("hkg-board", NVS_READONLY, &nvs) != ESP_OK) return;
+    uint8_t val = 0;
+    if (nvs_get_u8(nvs, "auto_switch", &val) == ESP_OK) out->auto_enabled = (val != 0);
+    if (nvs_get_u8(nvs, "auto_int_m", &val) == ESP_OK && valid_auto_interval(val))
+        out->auto_interval_min = val;
+    if (nvs_get_u8(nvs, "auto_res_m", &val) == ESP_OK && valid_auto_resume(val))
+        out->auto_resume_min = val;
+    nvs_close(nvs);
+}
+
+void network_save_settings(const struct app_settings *cfg) {
+    nvs_handle_t nvs;
+    if (nvs_open("hkg-board", NVS_READWRITE, &nvs) != ESP_OK) return;
+    nvs_set_u8(nvs, "auto_switch", cfg->auto_enabled ? 1 : 0);
+    nvs_set_u8(nvs, "auto_int_m", (uint8_t)(valid_auto_interval(cfg->auto_interval_min) ? cfg->auto_interval_min : 5));
+    nvs_set_u8(nvs, "auto_res_m", (uint8_t)(valid_auto_resume(cfg->auto_resume_min) ? cfg->auto_resume_min : 10));
+    nvs_commit(nvs);
+    nvs_close(nvs);
+}
+
+bool network_take_setup_request(void) {
+    nvs_handle_t nvs;
+    if (nvs_open("hkg-board", NVS_READWRITE, &nvs) != ESP_OK) return false;
+    uint8_t flag = 0;
+    bool requested = (nvs_get_u8(nvs, "setup_once", &flag) == ESP_OK && flag != 0);
+    if (requested) {
+        nvs_erase_key(nvs, "setup_once");
+        nvs_commit(nvs);
+    }
+    nvs_close(nvs);
+    return requested;
+}
+
+void network_request_setup_on_boot(void) {
+    nvs_handle_t nvs;
+    if (nvs_open("hkg-board", NVS_READWRITE, &nvs) != ESP_OK) return;
+    if (nvs_set_u8(nvs, "setup_once", 1) == ESP_OK) nvs_commit(nvs);
+    nvs_close(nvs);
+}
+
+void network_status(char ssid[33], char ip[16], bool *connected) {
+    memcpy(ssid, saved_station.sta.ssid, 32);
+    ssid[32] = 0;
+    ip[0] = 0;
+    bool up = wifi_running && net_events && (xEventGroupGetBits(net_events) & HAS_IP);
+    if (up && sta_netif) {
+        esp_netif_ip_info_t info;
+        if (esp_netif_get_ip_info(sta_netif, &info) == ESP_OK && info.ip.addr != 0)
+            snprintf(ip, 16, IPSTR, IP2STR(&info.ip));
+    }
+    if (connected) *connected = up;
+}
+
 void network_station(const wifi_config_t *cfg) {
-    esp_netif_create_default_wifi_sta();
+    sta_netif = esp_netif_create_default_wifi_sta();
     saved_station = *cfg;
     saved_station.sta.listen_interval = 10;
     saved_station.sta.pmf_cfg.capable = true;
@@ -721,7 +788,7 @@ const char *network_fetch(enum board b, struct schedule *out) {
         .user_data = &meta,
         .timeout_ms = 8000,
         .buffer_size = 4096,
-        .user_agent = "NOTE4C-HKG/2.0",
+        .user_agent = "NOTE4C-HKG/3.0",
     };
     esp_http_client_handle_t h = esp_http_client_init(&config);
     if (!h) return "HTTP MEMORY LOW";
@@ -807,7 +874,7 @@ const char *network_weather(struct airport_weather *out) {
             .timeout_ms = 8000,
             .buffer_size = 4096,
             .keep_alive_enable = true,
-            .user_agent = "NOTE4C-HKG/2.0",
+            .user_agent = "NOTE4C-HKG/3.0",
         };
         h = esp_http_client_init(&config);
         if (h) esp_http_client_set_header(h, "Accept-Encoding", "gzip");
