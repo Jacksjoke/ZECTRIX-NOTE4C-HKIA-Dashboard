@@ -2,7 +2,7 @@
 
 All notable changes to **HKIA Flight Info** (`ZECTRIX-NOTE4C-HKIA-Dashboard`) are documented in this file.
 
-## [3.0.0] - 2026-12-17
+## [3.0.0] - 2026-12-18
 
 ### Added
 - **First-Time Install Welcome Index Poster (`screen_welcome`):** Minimalist double-framed poster displayed once on fresh installation before Wi-Fi is configured, featuring the `[HKG]` aviation wings crest, custom Chek Lap Kok / Lantau skyline silhouette (climbing jet, Sky Bridge, Terminal 1 vaulted concourse, ATC Tower, Terminal 2), `Press any button to start setup` CTA pill, and `V3.0.0` tag. Waits in Wi-Fi-OFF light sleep without overlaying the dashboard battery widget.
@@ -25,6 +25,10 @@ All notable changes to **HKIA Flight Info** (`ZECTRIX-NOTE4C-HKIA-Dashboard`) ar
 - **Battery impact verified via 24-hour discrete-event simulation:** Confirmed `V3.0.0` default 5-minute Auto-Switch draws nearly identical daily energy (`+0.4% to +2.8%`, `~9.1–15.3 days` estimated on NOTE4C's `2,000 mAh` cell) compared with manual `PAX DEP`, as 42% fewer HTTPS polls offset extra e-paper refreshes.
 
 ### Fixed
+- **Intermittent `INVALID AIRPORT DATA` on HKIA feeds:** Replaced incremental TCP-chunk ROM `tinfl_decompress` (which could trigger miniz v9.1.15 bit-buffer rewind errors near the 8-byte RFC 1952 trailer) with contiguous PSRAM compressed buffering (~21 KB) + single-pass `flags = 0` decompression, 1 automatic retry on transient transfer/parse failures, and temporary `WIFI_PS_MIN_MODEM` during active TLS fetches.
+- **Midnight rollover & leftover-bucket tolerance (`flights.c`):** Prevented a single malformed leftover row in yesterday's bucket from invalidating today's 450+ valid flights, and allowed graceful rollover when HKIA's CDN cache hasn't flipped date yet at midnight.
+- **Stale HKO weather & `304 Not Modified` keep-alive stall:** Removed `esp_http_client_flush_response()` on bodiless HTTP `304` responses, shortened HKO weather polling to `5 min` (with `60 s` quick retry if HKO's 3 CSV files are staggered mid-publish), and synced the device clock from every HKIA/HKO HTTPS `Date:` header (plus 30-min SNTP re-triggers) to eliminate internal RC-oscillator light-sleep drift.
+- **USB Serial/JTAG availability while connected:** Enabled `CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y` so `/dev/cu.usbmodem*` remains reachable while plugged into a host computer without affecting battery light sleep when unplugged.
 - Guarded `present_frame()` with `show_battery` so the Welcome poster retains ADC low-battery cutoff protection without drawing a black battery overlay across the poster border.
 - Prevented unintended Wi-Fi rescans in `run_setup()` on non-`DETAILS` actions.
 

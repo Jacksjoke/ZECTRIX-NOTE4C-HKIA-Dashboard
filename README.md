@@ -44,7 +44,7 @@ If the port does not appear, hold the round **front OK (BOOT)** button, tap the 
 
 | File | Flash Address | Size | SHA-256 |
 | --- | --- | ---: | --- |
-| [`firmware/NOTE4C-HKG-v3.0.0.bin`](firmware/NOTE4C-HKG-v3.0.0.bin?raw=1) (`NOTE4C-HKG.bin`) | `0x0000` (merged full image) | `1,080,288` bytes (`1,055.0 KB`) | `6083ccc0548c54655aed88f19d0fe2cec277dc2d26f70dfe56add12784d28b82` |
+| [`firmware/NOTE4C-HKG-v3.0.0.bin`](firmware/NOTE4C-HKG-v3.0.0.bin?raw=1) (`NOTE4C-HKG.bin`) | `0x0000` (merged full image) | `1,080,912` bytes (`1,055.6 KB`) | `94fcd3b1ce370b6116e123a01a9cd1b076212e4210623a630f44fbc4a7b34072` |
 | [`firmware/NOTE4C-HKG-v2.0.0.bin`](firmware/NOTE4C-HKG-v2.0.0.bin?raw=1) *(previous)* | `0x0000` (merged full image) | `1,074,112` bytes (`1,048.9 KB`) | `af28c393f19d3e6a9aabba6040c297aff175c54b54f33d2989e444f4a8e29fcc` |
 
 ## First boot & connect to Wi-Fi
@@ -99,7 +99,7 @@ Both maps are rendered entirely offline from firmware primitives and **suspend W
 
 ### Airport Weather (`WEATHER`)
 
-Reads three Hong Kong Observatory regional datasets directly over a **single keep-alive HTTPS session** (with `If-None-Match` 304 support) every **10 minutes** (or immediately via `Hold OK 1–5 s`) for the **Chek Lap Kok (`VHHH`)** station:
+Reads three Hong Kong Observatory regional datasets directly over a **single keep-alive HTTPS session** (with `If-None-Match` 304 support) every **5 minutes** (with a 60 s quick retry if HKO's three CSVs are staggered mid-publish, or immediately via `Hold OK 1–5 s`) for the **Chek Lap Kok (`VHHH`)** station:
 
 - **Visual instruments:** Temperature card with thermal bar, Relative Humidity card with 10-block meter, and a 16-point meteorological wind compass overlaid with HKIA's **RWY 07/25** axis plus a `0–60 km/h` mean wind + red peak gust bar.
 - **Long-term TLS trust:** Uses Espressif's common CA bundle plus `Hongkong Post Root CA 3` ([`certs/hkpost_root_ca3.pem`](certs/hkpost_root_ca3.pem)) to ensure reliable HKO certificate verification.
@@ -111,9 +111,9 @@ Reads three Hong Kong Observatory regional datasets directly over a **single kee
 - **ESP-IDF Power Management:** Enables FreeRTOS tickless idle (`CONFIG_FREERTOS_USE_TICKLESS_IDLE=y`) and **automatic light sleep** (`esp_pm_configure`: 240 MHz active / 40 MHz min, `light_sleep_enable = true`) paired with `WIFI_PS_MAX_MODEM` (`listen_interval = 10`).
 - **Interrupt-driven buttons & display BUSY:** Uses level-triggered GPIO wakeup interrupts on `BTN_FRONT` (`GPIO0` / OK), `BTN_DOWN` (`GPIO18`), `BTN_UP` (`GPIO39`), and panel `BUSY` (`GPIO8`, 45 s timeout) with `gpio_sleep_sel_dis()` so the SoC sleeps deeply between presses and during ~12 s e-paper refreshes.
 - **Panel & SPI power hygiene:** The 30,000-byte framebuffer is allocated in internal DMA RAM (`MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA`), transmitted via interrupt-driven `spi_device_transmit()`. After each refresh, the panel enters deep sleep, SPI3 is torn down, `RESET`/`DC`/`CS`/`CLK`/`MOSI` are parked LOW (eliminating GPIO back-feeding), and the panel power rail switches off.
-- **Zero-DOM streaming JSON & ROM gzip:** Streaming RFC 8259 JSON state machine (~6 KB working heap, zero DOM tree, no `cJSON`) fed by ESP32-S3 ROM `tinfl_decompress` + `esp_rom_crc32_le` streaming RFC 1952 gzip decompression.
+- **Zero-DOM streaming JSON & contiguous PSRAM ROM gzip:** Streaming RFC 8259 JSON state machine (~6 KB working heap, zero DOM tree, no `cJSON`) fed by ESP32-S3 ROM `tinfl_decompress` + `esp_rom_crc32_le` over the full ~21 KB compressed PSRAM payload (eliminating chunk-boundary rewind errors) with 1 automatic retry and temporary `WIFI_PS_MIN_MODEM` during active TLS transfers.
 - **Battery telemetry & protection:** Uses a 12-sample trimmed-mean calibrated ADC reading on `GPIO4` (dropping min/max outliers). If voltage falls below `3250 mV` twice consecutively or below `3150 mV` once, the board renders `0%`, suspends Wi-Fi, and cleanly latches off `GPIO17` (`POWER_HOLD`) to protect the LiPo cell.
-- **Single-refresh boot & HK SNTP:** Boots directly into the live dashboard without a blocking 12-second "Connecting" pre-paint, and syncs time across `stdtime.gov.hk`, `hk.pool.ntp.org`, and `pool.ntp.org`.
+- **Drift-free wall clock & USB serial convenience:** Boots directly into the live dashboard without a blocking 12-second "Connecting" pre-paint, syncs across `stdtime.gov.hk`, `hk.pool.ntp.org`, and `pool.ntp.org`, continuously aligns `time(NULL)` from every HKIA/HKO HTTPS `Date:` header (preventing RC-oscillator light-sleep drift), and enables `CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION` so USB serial monitoring/flashing stays alive when plugged into a computer while retaining full light sleep on battery.
 
 ## Estimated battery life
 
@@ -124,7 +124,7 @@ The table below reports **24-hour discrete-event power simulation estimates** on
 | **`V3.0.0` Auto-Switch (5 min default)** | **+0.4% to +2.8%** *(nearly identical)* | **~9.1 – 15.3 days** | 42% fewer HTTPS fetches offset extra e-paper page flips |
 | **`V3.0.0` Auto-Switch (10 min interval)** | **-5% to -7%** | **~9.7 – 16.2 days** | Configurable in Settings (`Hold OK ≥ 10 s`) |
 | **`V3.0.0` Manual `PAX DEP` / `PAX ARR`** (`AUTO` OFF) | Baseline (`0%`) | **~9.3 – 15.4 days** | 4-min gzip + ETag poll |
-| **`V3.0.0` Manual `WEATHER`** (`AUTO` OFF) | **-22% to -28%** | **~12 – 20 days** | 10-min single keep-alive HKO poll |
+| **`V3.0.0` Manual `WEATHER`** (`AUTO` OFF) | **-22% to -28%** | **~12 – 20 days** | 5-min keep-alive HKO poll with `304` ETag |
 | **`V3.0.0` Manual `MAPS` / `AIRLINES`** (`AUTO` OFF) | Wi-Fi OFF idle | **~20 – 28+ days** | `esp_wifi_stop()` while parked |
 
 ## Build from source
