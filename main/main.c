@@ -310,6 +310,14 @@ static int64_t update_flights(struct panel *p) {
     return wake_at;
 }
 
+static bool weather_timestamps_aligned(const struct airport_weather *w) {
+    time_t ref = w->readings[0].at;
+    if (!ref) return false;
+    for (int i = 0; i < WEATHER_SERIES_COUNT; ++i)
+        if (w->failed[i] || w->readings[i].at != ref) return false;
+    return true;
+}
+
 static TickType_t update_page(struct panel *p) {
     bool auto_switched = false;
     int64_t now_us = esp_timer_get_time();
@@ -348,7 +356,8 @@ static TickType_t update_page(struct panel *p) {
     } else if (page == PAGE_WEATHER) {
         if (esp_timer_get_time() >= weather_due) {
             weather_error = network_weather(&weather);
-            weather_due = esp_timer_get_time() + (weather_error ? 120 : 600) * SECOND_US;
+            int next_s = weather_error ? 120 : (weather_timestamps_aligned(&weather) ? 300 : 60);
+            weather_due = esp_timer_get_time() + (int64_t)next_s * SECOND_US;
         }
         screen_weather(p->frame, &weather, weather_error, time(NULL));
         present(p, 0);

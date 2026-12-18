@@ -124,6 +124,9 @@ struct flight_stream {
     time_t minute;
     char today[11];
     bool found_today;
+    int matched_buckets;
+    int total_list_count;
+    int total_usable;
     bool valid;
     bool error;
 
@@ -427,11 +430,16 @@ static void on_obj_end(struct flight_stream *st) {
             if (!st->bucket.list_is_array || !st->bucket.midnight) {
                 st->valid = false;
             } else {
+                ++st->matched_buckets;
+                st->total_list_count += st->bucket.list_count;
+                st->total_usable += st->bucket.usable;
+                time_t pub = published_time(st->bucket.updated);
                 if (!strcmp(st->today, st->bucket.date)) {
                     st->found_today = true;
-                    st->candidate.published = published_time(st->bucket.updated);
+                    if (pub) st->candidate.published = pub;
+                } else if (!st->found_today && pub > st->candidate.published) {
+                    st->candidate.published = pub;
                 }
-                if (st->bucket.list_count && !st->bucket.usable) st->valid = false;
             }
         }
     } else if (st->depth == 4 && st->row.active) {
@@ -830,7 +838,8 @@ static void finalize_airlines(struct flight_stream *st) {
 bool flight_stream_finish(struct flight_stream *st, struct schedule *out) {
     if (!st || st->error || st->lex != LEX_NONE || st->depth != 0 || st->expect != EXP_EOF)
         return false;
-    if (!st->found_today || !st->valid) return false;
+    if (!st->valid || st->matched_buckets <= 0) return false;
+    if (st->total_list_count > 0 && st->total_usable <= 0) return false;
     finalize_airlines(st);
     *out = st->candidate;
     return true;

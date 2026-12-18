@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/time.h>
 
 static EventGroupHandle_t net_events;
 static SemaphoreHandle_t scan_lock;
@@ -32,6 +33,7 @@ static esp_netif_t *sta_netif;
 static wifi_config_t saved_station;
 static bool wifi_running;
 static bool clock_synced;
+static int64_t last_clock_sync_us;
 static void (*restart_callback)(void);
 static struct nearby cached_setup_scan;
 static bool initial_scan_ready;
@@ -524,139 +526,150 @@ static const char *connect_station(void) {
         if (esp_netif_sntp_start() != ESP_OK) return "CLOCK SYNC FAILED";
         if (esp_netif_sntp_sync_wait(pdMS_TO_TICKS(10000)) != ESP_OK) return "CLOCK SYNC FAILED";
         clock_synced = true;
+        last_clock_sync_us = esp_timer_get_time();
+    } else if (esp_timer_get_time() - last_clock_sync_us >= 30LL * 60 * 1000000) {
+        // Re-trigger SNTP periodically so internal RC light-sleep drift never accumulates.
+        esp_netif_sntp_start();
+        last_clock_sync_us = esp_timer_get_time();
     }
     return NULL;
 }
 
-/* --- Streaming RFC 1952 gzip decompressor using ESP32-S3 ROM miniz --- */
+/* --- RFC 7231 HTTP Date parser (UTC) to keep wall clock locked during light sleep --- */
+
+static time_t parse_http_date(const char *s) {
+    // Format: "Fri, 18 Dec 2026 10:50:04 GMT"
+    static const char *const mons[12] = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+    };
+    if (!s) return 0;
+    const char *p = strchr(s, ',');
+    p = p ? p + 1 : s;
+    while (*p == ' ') ++p;
+    int day = 0, year = 0, hour = 0, min = 0, sec = 0;
+    char mon_s[4] = {0}, tz_s[4] = {0};
+    if (sscanf(p, "%2d %3s %4d %2d:%2d:%2d %3s", &day, mon_s, &year, &hour, &min, &sec, tz_s) != 7)
+        return 0;
+    if (strcmp(tz_s, "GMT") != 0 || year < 2024 || year > 2099 || day < 1 || day > 31 ||
+        hour < 0 || hour > 23 || min < 0 || min > 59 || sec < 0 || sec > 60)
+        return 0;
+    int month = 0;
+    for (int i = 0; i < 12; ++i)
+        if (!strcasecmp(mon_s, mons[i])) { month = i + 1; break; }
+    if (!month) return 0;
+    // Howard Hinnant's exact civil-to-days algorithm (UTC, independent of local TZ).
+    int64_t y = year - (month <= 2);
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    int64_t yoe = y - era * 400;
+    int64_t doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    int64_t days = era * 146097 + doe - 719468;
+    return (time_t)(days * 86400 + hour * 3600 + min * 60 + (sec == 60 ? 59 : sec));
+}
+
+static void sync_clock_from_http(time_t server_utc) {
+    if (server_utc < 1700000000) return;
+    time_t cur = time(NULL);
+    int64_t diff = (int64_t)server_utc - (int64_t)cur;
+    if (!clock_synced || diff >= 10 || diff <= -10) {
+        struct timeval tv = {.tv_sec = server_utc, .tv_usec = 500000};
+        settimeofday(&tv, NULL);
+        clock_synced = true;
+        last_clock_sync_us = esp_timer_get_time();
+    }
+}
+
+/* --- Contiguous PSRAM RFC 1952 gzip decompressor using ESP32-S3 ROM miniz --- */
 
 typedef bool (*stream_sink_fn)(void *ctx, const char *data, size_t len);
 
-enum gz_state { GZ_HDR, GZ_XLEN, GZ_EXTRA, GZ_NAME, GZ_COMMENT, GZ_HCRC, GZ_DATA, GZ_TRAILER, GZ_DONE };
-
-struct gzip_stream {
+struct gzip_work {
     tinfl_decompressor decomp;
     uint8_t dict[TINFL_LZ_DICT_SIZE];
-    size_t dict_pos;
-    enum gz_state state;
-    uint8_t hdr[10];
-    uint8_t trailer[8];
-    uint8_t pos;
-    uint8_t flags;
-    uint16_t extra_rem;
-    uint32_t crc;
-    uint32_t total_out;
-    stream_sink_fn sink;
-    void *sink_ctx;
-    bool failed;
 };
 
-static void gzip_advance_header(struct gzip_stream *gz, enum gz_state from) {
-    if (from < GZ_XLEN && (gz->flags & 0x04)) { gz->state = GZ_XLEN; gz->pos = 0; return; }
-    if (from < GZ_NAME && (gz->flags & 0x08)) { gz->state = GZ_NAME; return; }
-    if (from < GZ_COMMENT && (gz->flags & 0x10)) { gz->state = GZ_COMMENT; return; }
-    if (from < GZ_HCRC && (gz->flags & 0x02)) { gz->state = GZ_HCRC; gz->pos = 0; return; }
-    tinfl_init(&gz->decomp);
-    gz->dict_pos = 0;
-    gz->state = GZ_DATA;
-}
+static bool gzip_decompress_buf(const uint8_t *raw, size_t raw_len, stream_sink_fn sink, void *sink_ctx) {
+    if (!raw || raw_len < 18 || raw[0] != 0x1F || raw[1] != 0x8B || raw[2] != 8) {
+        ESP_LOGW(TAG, "gzip bad header len=%zu", raw_len);
+        return false;
+    }
+    uint8_t flags = raw[3];
+    size_t pos = 10;
+    if (flags & 0x04) { // FEXTRA
+        if (pos + 2 > raw_len) return false;
+        size_t xlen = (size_t)raw[pos] | ((size_t)raw[pos + 1] << 8);
+        pos += 2 + xlen;
+    }
+    if (flags & 0x08) { // FNAME
+        while (pos < raw_len && raw[pos] != 0) ++pos;
+        if (pos >= raw_len) return false;
+        ++pos;
+    }
+    if (flags & 0x10) { // FCOMMENT
+        while (pos < raw_len && raw[pos] != 0) ++pos;
+        if (pos >= raw_len) return false;
+        ++pos;
+    }
+    if (flags & 0x02) pos += 2; // FHCRC
+    if (pos + 8 > raw_len) return false;
 
-static bool gzip_feed(struct gzip_stream *gz, const uint8_t *in, size_t len, bool is_eof) {
-    if (gz->failed) return false;
-    size_t i = 0;
-    while (i < len || (is_eof && gz->state == GZ_DATA)) {
-        switch (gz->state) {
-        case GZ_HDR:
-            gz->hdr[gz->pos++] = in[i++];
-            if (gz->pos == 10) {
-                if (gz->hdr[0] != 0x1F || gz->hdr[1] != 0x8B || gz->hdr[2] != 8) {
-                    gz->failed = true;
-                    return false;
-                }
-                gz->flags = gz->hdr[3];
-                gzip_advance_header(gz, GZ_HDR);
+    // Pass only the exact deflate payload (raw[pos .. deflate_end]) with flags=0
+    // (no TINFL_FLAG_HAS_MORE_INPUT) so ROM miniz v9.1.15 never rewinds across chunk
+    // boundaries or consumes bytes from the 8-byte RFC 1952 trailer.
+    size_t deflate_end = raw_len - 8;
+    struct gzip_work *wk = psram_alloc(sizeof(*wk), true);
+    if (!wk) return false;
+    tinfl_init(&wk->decomp);
+
+    size_t dict_pos = 0;
+    uint32_t crc = 0, total_out = 0;
+    tinfl_status status = TINFL_STATUS_HAS_MORE_OUTPUT;
+    while (status == TINFL_STATUS_HAS_MORE_OUTPUT) {
+        size_t in_bytes = deflate_end - pos;
+        size_t out_bytes = TINFL_LZ_DICT_SIZE - dict_pos;
+        status = tinfl_decompress(&wk->decomp, raw + pos, &in_bytes,
+                                  wk->dict, wk->dict + dict_pos, &out_bytes, 0);
+        if (out_bytes) {
+            crc = esp_rom_crc32_le(crc, wk->dict + dict_pos, (uint32_t)out_bytes);
+            total_out += (uint32_t)out_bytes;
+            if (!sink(sink_ctx, (const char *)(wk->dict + dict_pos), out_bytes)) {
+                free(wk);
+                return false;
             }
-            break;
-        case GZ_XLEN:
-            gz->hdr[gz->pos++] = in[i++];
-            if (gz->pos == 2) {
-                gz->extra_rem = (uint16_t)(gz->hdr[0] | ((uint16_t)gz->hdr[1] << 8));
-                if (gz->extra_rem) gz->state = GZ_EXTRA;
-                else gzip_advance_header(gz, GZ_EXTRA);
-            }
-            break;
-        case GZ_EXTRA: {
-            size_t skip = len - i;
-            if (skip > gz->extra_rem) skip = gz->extra_rem;
-            i += skip;
-            gz->extra_rem = (uint16_t)(gz->extra_rem - skip);
-            if (!gz->extra_rem) gzip_advance_header(gz, GZ_EXTRA);
-            break;
+            dict_pos = (dict_pos + out_bytes) & (TINFL_LZ_DICT_SIZE - 1);
         }
-        case GZ_NAME:
-            if (in[i++] == 0) gzip_advance_header(gz, GZ_NAME);
-            break;
-        case GZ_COMMENT:
-            if (in[i++] == 0) gzip_advance_header(gz, GZ_COMMENT);
-            break;
-        case GZ_HCRC:
-            ++i;
-            if (++gz->pos == 2) gzip_advance_header(gz, GZ_HCRC);
-            break;
-        case GZ_DATA: {
-            size_t in_bytes = len - i;
-            size_t out_bytes = TINFL_LZ_DICT_SIZE - gz->dict_pos;
-            uint32_t flg = is_eof ? 0 : TINFL_FLAG_HAS_MORE_INPUT;
-            tinfl_status status = tinfl_decompress(
-                &gz->decomp, in ? in + i : (const uint8_t *)"", &in_bytes,
-                gz->dict, gz->dict + gz->dict_pos, &out_bytes, flg);
-            i += in_bytes;
-            if (out_bytes) {
-                gz->crc = esp_rom_crc32_le(gz->crc, gz->dict + gz->dict_pos, (uint32_t)out_bytes);
-                gz->total_out += (uint32_t)out_bytes;
-                if (!gz->sink(gz->sink_ctx, (const char *)(gz->dict + gz->dict_pos), out_bytes)) {
-                    gz->failed = true;
-                    return false;
-                }
-                gz->dict_pos = (gz->dict_pos + out_bytes) & (TINFL_LZ_DICT_SIZE - 1);
-            }
-            if (status < 0) { gz->failed = true; return false; }
-            if (status == TINFL_STATUS_DONE) {
-                gz->state = GZ_TRAILER;
-                gz->pos = 0;
-            } else if (status == TINFL_STATUS_NEEDS_MORE_INPUT) {
-                if (is_eof) { gz->failed = true; return false; }
-                return true;
-            }
-            break;
-        }
-        case GZ_TRAILER:
-            gz->trailer[gz->pos++] = in[i++];
-            if (gz->pos == 8) {
-                uint32_t exp_crc = (uint32_t)gz->trailer[0] | ((uint32_t)gz->trailer[1] << 8) |
-                    ((uint32_t)gz->trailer[2] << 16) | ((uint32_t)gz->trailer[3] << 24);
-                uint32_t exp_size = (uint32_t)gz->trailer[4] | ((uint32_t)gz->trailer[5] << 8) |
-                    ((uint32_t)gz->trailer[6] << 16) | ((uint32_t)gz->trailer[7] << 24);
-                if (gz->crc != exp_crc || gz->total_out != exp_size) {
-                    gz->failed = true;
-                    return false;
-                }
-                gz->state = GZ_DONE;
-            }
-            break;
-        case GZ_DONE:
-            gz->failed = true;
+        if (status == TINFL_STATUS_DONE) break;
+        if (status != TINFL_STATUS_HAS_MORE_OUTPUT || in_bytes > deflate_end - pos ||
+            (in_bytes == 0 && out_bytes == 0)) {
+            ESP_LOGW(TAG, "gzip tinfl err=%d pos=%zu/%zu out=%lu",
+                     (int)status, pos, deflate_end, (unsigned long)total_out);
+            free(wk);
             return false;
         }
+        pos += in_bytes;
     }
-    return !gz->failed;
+    free(wk);
+
+    const uint8_t *tr = raw + deflate_end;
+    uint32_t exp_crc = (uint32_t)tr[0] | ((uint32_t)tr[1] << 8) |
+                       ((uint32_t)tr[2] << 16) | ((uint32_t)tr[3] << 24);
+    uint32_t exp_size = (uint32_t)tr[4] | ((uint32_t)tr[5] << 8) |
+                        ((uint32_t)tr[6] << 16) | ((uint32_t)tr[7] << 24);
+    if (crc != exp_crc || total_out != exp_size) {
+        ESP_LOGW(TAG, "gzip trailer crc=%08lx/%08lx sz=%lu/%lu",
+                 (unsigned long)crc, (unsigned long)exp_crc,
+                 (unsigned long)total_out, (unsigned long)exp_size);
+        return false;
+    }
+    return true;
 }
 
-/* --- Unified streaming HTTPS transfer with ETag, gzip, redirects & keep-alive --- */
+/* --- Unified HTTPS transfer with ETag, gzip, HTTP Date clock sync, redirects & keep-alive --- */
 
 struct http_resp_meta {
     bool is_gzip;
     char etag[64];
+    time_t server_utc;
 };
 
 static esp_err_t http_event_cb(esp_http_client_event_t *evt) {
@@ -668,6 +681,8 @@ static esp_err_t http_event_cb(esp_http_client_event_t *evt) {
                 m->is_gzip = true;
         } else if (!strcasecmp(evt->header_key, "ETag")) {
             snprintf(m->etag, sizeof(m->etag), "%s", evt->header_value);
+        } else if (!strcasecmp(evt->header_key, "Date")) {
+            m->server_utc = parse_http_date(evt->header_value);
         }
     }
     return ESP_OK;
@@ -695,6 +710,7 @@ static enum transfer_status http_stream(esp_http_client_handle_t h, struct http_
             esp_http_client_close(h);
         }
         if (!opened) return XFER_ERROR;
+        if (meta->server_utc) sync_clock_from_http(meta->server_utc);
         if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
             if (esp_http_client_set_redirection(h) != ESP_OK) {
                 esp_http_client_close(h);
@@ -707,7 +723,9 @@ static enum transfer_status http_stream(esp_http_client_handle_t h, struct http_
     }
 
     if (status == 304) {
-        esp_http_client_flush_response(h, NULL);
+        // RFC 9110: 304 has no body. Avoid esp_http_client_flush_response(), which can
+        // block until timeout because fetch_headers marks bodiless responses as chunked.
+        if (!esp_http_client_is_complete_data_received(h)) esp_http_client_close(h);
         return XFER_NOT_MODIFIED;
     }
     if (status != 200 || length < 0) {
@@ -725,16 +743,20 @@ static enum transfer_status http_stream(esp_http_client_handle_t h, struct http_
         esp_http_client_close(h);
         return XFER_MEM_LOW;
     }
-    struct gzip_stream *gz = NULL;
+
+    // For gzip responses (e.g. ~21 KB HKIA feed), accumulate the compact compressed body
+    // in PSRAM first so decompression runs cleanly on a single contiguous buffer.
+    uint8_t *raw = NULL;
+    size_t raw_cap = 0;
     if (meta->is_gzip) {
-        gz = psram_alloc(sizeof(*gz), true);
-        if (!gz) {
+        raw_cap = (length > 0 && (size_t)length <= max_raw) ? (size_t)length : 32768;
+        if (max_raw && raw_cap > max_raw) raw_cap = max_raw;
+        raw = psram_alloc(raw_cap, false);
+        if (!raw) {
             free(buf);
             esp_http_client_close(h);
             return XFER_MEM_LOW;
         }
-        gz->sink = sink;
-        gz->sink_ctx = sink_ctx;
     }
 
     enum transfer_status res = XFER_OK;
@@ -744,23 +766,36 @@ static enum transfer_status http_stream(esp_http_client_handle_t h, struct http_
         int n = esp_http_client_read(h, buf, READ_BUF_BYTES);
         if (n < 0) { res = XFER_ERROR; break; }
         if (n == 0) break;
-        total_raw += (size_t)n;
-        if (max_raw && total_raw > max_raw) { res = XFER_TOO_LARGE; break; }
-        bool ok = gz ? gzip_feed(gz, (const uint8_t *)buf, (size_t)n, false)
-                     : sink(sink_ctx, buf, (size_t)n);
-        if (!ok) { res = XFER_SINK_ERR; break; }
+        if (max_raw && total_raw + (size_t)n > max_raw) { res = XFER_TOO_LARGE; break; }
+        if (meta->is_gzip) {
+            if (total_raw + (size_t)n > raw_cap) {
+                size_t next_cap = raw_cap * 2;
+                while (next_cap < total_raw + (size_t)n) next_cap *= 2;
+                if (max_raw && next_cap > max_raw) next_cap = max_raw;
+                uint8_t *grown = psram_alloc(next_cap, false);
+                if (!grown) { res = XFER_MEM_LOW; break; }
+                memcpy(grown, raw, total_raw);
+                free(raw);
+                raw = grown;
+                raw_cap = next_cap;
+            }
+            memcpy(raw + total_raw, buf, (size_t)n);
+            total_raw += (size_t)n;
+        } else {
+            total_raw += (size_t)n;
+            if (!sink(sink_ctx, buf, (size_t)n)) { res = XFER_SINK_ERR; break; }
+        }
     }
 
     if (res == XFER_OK) {
         if (!esp_http_client_is_complete_data_received(h) || (length && total_raw != (size_t)length)) {
             res = XFER_ERROR;
-        } else if (gz) {
-            if (gz->state == GZ_DATA) gzip_feed(gz, NULL, 0, true);
-            if (gz->failed || gz->state != GZ_DONE) res = XFER_SINK_ERR;
+        } else if (meta->is_gzip) {
+            if (!gzip_decompress_buf(raw, total_raw, sink, sink_ctx)) res = XFER_SINK_ERR;
         }
     }
     if (res != XFER_OK) esp_http_client_close(h);
-    free(gz);
+    free(raw);
     free(buf);
     return res;
 }
@@ -772,56 +807,76 @@ static bool flight_sink(void *ctx, const char *data, size_t len) {
 const char *network_fetch(enum board b, struct schedule *out) {
     const char *error = connect_station();
     if (error) return error;
-    time_t now = time(NULL);
-    struct tm local;
-    localtime_r(&now, &local);
-    char day[11], url[212];
-    strftime(day, sizeof(day), "%Y-%m-%d", &local);
-    snprintf(url, sizeof(url), "https://www.hongkongairport.com/flightinfo-rest/rest/flights"
-             "?date=%s&lang=en&cargo=false&arrival=%s&span=2", day, is_arrival(b) ? "true" : "false");
 
-    struct http_resp_meta meta = {0};
-    esp_http_client_config_t config = {
-        .url = url,
-        .crt_bundle_attach = esp_crt_bundle_attach,
-        .event_handler = http_event_cb,
-        .user_data = &meta,
-        .timeout_ms = 8000,
-        .buffer_size = 4096,
-        .user_agent = "NOTE4C-HKG/3.0",
-    };
-    esp_http_client_handle_t h = esp_http_client_init(&config);
-    if (!h) return "HTTP MEMORY LOW";
-    esp_http_client_set_header(h, "Accept-Encoding", "gzip");
+    // Lower Wi-Fi sleep latency during active TLS download, then restore MAX_MODEM.
+    esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+    const char *result = "INVALID AIRPORT DATA";
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        time_t now = time(NULL);
+        struct tm local;
+        localtime_r(&now, &local);
+        char day[11], url[212];
+        strftime(day, sizeof(day), "%Y-%m-%d", &local);
+        snprintf(url, sizeof(url), "https://www.hongkongairport.com/flightinfo-rest/rest/flights"
+                 "?date=%s&lang=en&cargo=false&arrival=%s&span=2", day, is_arrival(b) ? "true" : "false");
 
-    struct flight_stream *st = flight_stream_new(b, now);
-    if (!st) {
+        struct http_resp_meta meta = {0};
+        esp_http_client_config_t config = {
+            .url = url,
+            .crt_bundle_attach = esp_crt_bundle_attach,
+            .event_handler = http_event_cb,
+            .user_data = &meta,
+            .timeout_ms = 10000,
+            .buffer_size = 4096,
+            .user_agent = "NOTE4C-HKG/3.0",
+        };
+        esp_http_client_handle_t h = esp_http_client_init(&config);
+        if (!h) { result = "HTTP MEMORY LOW"; break; }
+        esp_http_client_set_header(h, "Accept-Encoding", "gzip");
+
+        struct flight_stream *st = flight_stream_new(b, now);
+        if (!st) {
+            esp_http_client_cleanup(h);
+            result = "PSRAM LOW";
+            break;
+        }
+
+        const char *etag = (attempt == 0 && out->fetched && flight_etag[b][0] && !strcmp(flight_day[b], day))
+                           ? flight_etag[b] : NULL;
+        enum transfer_status xfer = http_stream(h, &meta, etag, 2 * 1024 * 1024, flight_sink, st, false);
         esp_http_client_cleanup(h);
-        return "PSRAM LOW";
-    }
 
-    const char *etag = (out->fetched && flight_etag[b][0] && !strcmp(flight_day[b], day))
-                       ? flight_etag[b] : NULL;
-    enum transfer_status xfer = http_stream(h, &meta, etag, 2 * 1024 * 1024, flight_sink, st, false);
-    esp_http_client_cleanup(h);
+        if (xfer == XFER_NOT_MODIFIED) {
+            flight_stream_free(st);
+            out->fetched = time(NULL);
+            result = NULL;
+            break;
+        }
+        if (xfer == XFER_TOO_LARGE) { flight_stream_free(st); result = "FEED TOO LARGE"; break; }
+        if (xfer == XFER_MEM_LOW)   { flight_stream_free(st); result = "PSRAM LOW"; break; }
+        if (xfer == XFER_ERROR) {
+            flight_stream_free(st);
+            result = "FEED OFFLINE";
+            if (attempt == 0) { vTaskDelay(pdMS_TO_TICKS(400)); continue; }
+            break;
+        }
 
-    if (xfer == XFER_NOT_MODIFIED) {
+        bool ok = (xfer == XFER_OK) && flight_stream_finish(st, out);
         flight_stream_free(st);
-        out->fetched = time(NULL);
-        return NULL;
+        if (ok) {
+            out->fetched = time(NULL);
+            snprintf(flight_day[b], sizeof(flight_day[b]), "%s", day);
+            snprintf(flight_etag[b], sizeof(flight_etag[b]), "%s", meta.etag);
+            result = NULL;
+            break;
+        }
+        ESP_LOGW(TAG, "Flight parse failed board=%d attempt=%d xfer=%d gzip=%d",
+                 b, attempt, (int)xfer, meta.is_gzip);
+        result = "INVALID AIRPORT DATA";
+        if (attempt == 0) vTaskDelay(pdMS_TO_TICKS(400));
     }
-    if (xfer == XFER_TOO_LARGE) { flight_stream_free(st); return "FEED TOO LARGE"; }
-    if (xfer == XFER_MEM_LOW)   { flight_stream_free(st); return "PSRAM LOW"; }
-    if (xfer == XFER_ERROR)     { flight_stream_free(st); return "FEED OFFLINE"; }
-
-    bool ok = (xfer == XFER_OK) && flight_stream_finish(st, out);
-    flight_stream_free(st);
-    if (ok) {
-        out->fetched = time(NULL);
-        snprintf(flight_day[b], sizeof(flight_day[b]), "%s", day);
-        snprintf(flight_etag[b], sizeof(flight_etag[b]), "%s", meta.etag);
-    }
-    return ok ? NULL : "INVALID AIRPORT DATA";
+    esp_wifi_set_ps(WIFI_PS_MAX_MODEM);
+    return result;
 }
 
 struct csv_buf {
@@ -863,6 +918,7 @@ const char *network_weather(struct airport_weather *out) {
     struct http_resp_meta meta = {0};
     esp_http_client_handle_t h = NULL;
     if (!connection) {
+        esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
         char first_url[128];
         snprintf(first_url, sizeof(first_url),
                  "https://data.weather.gov.hk/weatherAPI/hko_data/regional-weather/%s", files[0]);
@@ -871,7 +927,7 @@ const char *network_weather(struct airport_weather *out) {
             .crt_bundle_attach = esp_crt_bundle_attach,
             .event_handler = http_event_cb,
             .user_data = &meta,
-            .timeout_ms = 8000,
+            .timeout_ms = 10000,
             .buffer_size = 4096,
             .keep_alive_enable = true,
             .user_agent = "NOTE4C-HKG/3.0",
@@ -889,7 +945,7 @@ const char *network_weather(struct airport_weather *out) {
             if (i == 0 || esp_http_client_set_url(h, url) == ESP_OK) {
                 struct csv_buf cb = {.limit = WEATHER_MAX_BYTES};
                 const char *etag = (out->readings[i].at && weather_etag[i][0]) ? weather_etag[i] : NULL;
-                enum transfer_status xfer = http_stream(h, &meta, etag, WEATHER_MAX_BYTES, csv_sink, &cb, i > 0);
+                enum transfer_status xfer = http_stream(h, &meta, etag, WEATHER_MAX_BYTES, csv_sink, &cb, true);
                 if (xfer == XFER_NOT_MODIFIED) {
                     ok = true;
                 } else if (xfer == XFER_OK && cb.data && cb.used) {
@@ -904,6 +960,7 @@ const char *network_weather(struct airport_weather *out) {
     }
 
     if (h) esp_http_client_cleanup(h);
+    if (!connection) esp_wifi_set_ps(WIFI_PS_MAX_MODEM);
     if (connection) return connection;
     if (failures == WEATHER_SERIES_COUNT) return "HKO DATA UNAVAILABLE";
     return failures ? "PARTIAL HKO DATA" : NULL;
